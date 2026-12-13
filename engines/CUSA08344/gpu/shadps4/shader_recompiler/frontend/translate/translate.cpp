@@ -995,7 +995,7 @@ void Translator::SetDst(const InstOperand& operand, const IR::U32F32& value) {
         // treating the scalar as a boolean or overwriting all 64 lanes.
         const IR::Value previous = ir.UnpackUint2x32(ir.Ballot(ir.GetExec()));
         const IR::U32 bits = result.Type() == IR::Type::F32
-            ? ir.BitCast<IR::U32>(result) : IR::U32{result};
+            ? ir.BitCast<IR::U32>(IR::F32{result}) : IR::U32{result};
         const IR::U32 lo = operand.field == OperandField::ExecLo
             ? bits : IR::U32{ir.CompositeExtract(previous, 0U)};
         const IR::U32 hi = operand.field == OperandField::ExecHi
