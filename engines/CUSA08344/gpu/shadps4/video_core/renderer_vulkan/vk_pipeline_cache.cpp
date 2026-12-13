@@ -1019,6 +1019,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             regs.viewports, [](const auto& vp) { return vp.xscale != 0; }));
         key.depth_test_enable = regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
         key.depth_write_enable = key.depth_test_enable && regs.depth_control.depth_write_enable &&
+                                 !regs.depth_view.z_read_only &&
                                  !regs.depth_render_control.depth_clear_enable;
         key.depth_compare_op = key.depth_test_enable
                                    ? LiverpoolToVK::CompareOp(regs.depth_control.depth_func)
@@ -1050,7 +1051,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                 .compareOp = LiverpoolToVK::CompareOp(regs.depth_control.stencil_bf_func),
             } : key.stencil_front;
             if (BakedDynamicState()) {
-                const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
+                const bool stencil_clear = regs.depth_render_control.stencil_clear_enable ||
+                                           regs.depth_view.stencil_read_only;
                 const auto& front = regs.stencil_ref_front;
                 const auto& back = regs.depth_control.backface_enable ? regs.stencil_ref_back
                                                                       : regs.stencil_ref_front;

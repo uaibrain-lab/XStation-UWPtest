@@ -195,6 +195,8 @@ private:
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;
+        bool depth_read_only = false;
+        bool stencil_read_only = false;
         bool operator==(const BeginSignature&) const = default;
     };
     BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline) const;

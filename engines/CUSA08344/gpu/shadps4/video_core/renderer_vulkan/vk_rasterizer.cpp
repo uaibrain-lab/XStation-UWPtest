@@ -3629,6 +3629,8 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
+    sig.depth_read_only = regs.depth_view.z_read_only;
+    sig.stencil_read_only = regs.depth_view.stencil_read_only;
     return sig;
 }
 
@@ -3944,27 +3946,28 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto slice = image_view.info.range.base.layer;
         const bool reg_depth_clear =
             regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
-            regs.depth_control.depth_write_enable;
+            regs.depth_control.depth_write_enable && !regs.depth_view.z_read_only;
         const bool meta_cleared = texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_depth_clear = reg_depth_clear || meta_cleared;
         // Detroit: a register clear only clears what its draws cover (inside the scissor); an
         // HTILE (meta) clear covers the whole slice.
         depth_clear_in_scissor = reg_depth_clear && !meta_cleared;
-        const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable &&
+                                      !regs.depth_view.stencil_read_only && regs.depth_buffer.StencilValid();
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
 
         const bool has_stencil = image.info.props.has_stencil;
-        // Stencil writes can be enabled while depth writes are off.
-        const bool stencil_write =
-            has_stencil && regs.depth_control.stencil_enable && !desc.view_info.is_storage;
-        const auto new_layout = desc.view_info.is_storage
+        // A loadOp clear also writes the attachment, even when subsequent
+        // draws only read it. Use a writable layout for those passes.
+        const bool depth_write = desc.view_info.is_storage || is_depth_clear;
+        const bool stencil_write = has_stencil && (is_stencil_clear ||
+            (regs.depth_control.stencil_enable && !regs.depth_view.stencil_read_only));
+        const auto new_layout = depth_write || stencil_write
                                     ? has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                   : vk::ImageLayout::eDepthAttachmentOptimal
-                                : stencil_write
-                                    ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
-                                : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
-                                              : vk::ImageLayout::eDepthReadOnlyOptimal;
+                                    : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                  : vk::ImageLayout::eDepthReadOnlyOptimal;
         if (!reduced) needs_barrier |= runtime.Transit(&image, new_layout,
                                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
                                              vk::PipelineStageFlagBits2::eLateFragmentTests,
@@ -4552,11 +4555,13 @@ void Rasterizer::UpdateDepthStencilState() const {
     dynamic_state.SetDepthTestEnabled(depth_test_enabled);
     if (depth_test_enabled) {
         dynamic_state.SetDepthWriteEnabled(regs.depth_control.depth_write_enable &&
+                                           !regs.depth_view.z_read_only &&
                                            !regs.depth_render_control.depth_clear_enable);
         dynamic_state.SetDepthCompareOp(LiverpoolToVK::CompareOp(regs.depth_control.depth_func));
     }
 
-    const auto depth_bounds_test_enabled = regs.depth_control.depth_bounds_enable;
+    const auto depth_bounds_test_enabled = instance.IsDepthBoundsSupported() &&
+                                           regs.depth_control.depth_bounds_enable;
     dynamic_state.SetDepthBoundsTestEnabled(depth_bounds_test_enabled);
     if (depth_bounds_test_enabled) {
         dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
@@ -4590,7 +4595,8 @@ void Rasterizer::UpdateDepthStencilState() const {
         } : front_ops;
         dynamic_state.SetStencilOps(front_ops, back_ops);
 
-        const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        const bool stencil_clear = regs.depth_render_control.stencil_clear_enable ||
+                                   regs.depth_view.stencil_read_only;
         const auto front = regs.stencil_ref_front;
         const auto back =
             regs.depth_control.backface_enable ? regs.stencil_ref_back : regs.stencil_ref_front;
