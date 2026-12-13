@@ -72,6 +72,8 @@ static char title_id[16]="UNKNOWN";
 static struct { int used; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
+static int32_t memory_user=-1;
+static char memory_meta[640];
 static size_t mounts_done, memory_writes;
 
 /* Bloodborne "sound hack" (rainvmaker, from the Diegolix29 shadPS4 fork): the game data
@@ -227,15 +229,18 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
             pthread_mutex_unlock(&lock); return ERR_INTERNAL;
         }
     }
+    char point[32];
+    snprintf(point,sizeof(point),"/savedata%d",slot);
+    if (runtime_file_mount(point,host)) {
+        memset(result,0,sizeof(*result));
+        pthread_mutex_unlock(&lock);return ERR_INTERNAL;
+    }
     slots[slot].used=1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
     memset(result,0,sizeof(*result));
-    char point[32];
-    snprintf(point,sizeof(point),"/savedata%d",slot&15);
     memcpy(result->point.data,point,strlen(point)+1);
     result->status=exists ? 0 : 1; /* CREATED */
-    runtime_file_mount(result->point.data,host);
     ++mounts_done;
     pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' mounted at %s (%s%s)\n",dir->data,result->point.data,
@@ -251,9 +256,12 @@ static ABI int32_t save_mount2(const Mount2 *m, MountResult *result) {
     return mount(m->user,NULL,m->dir,m->mode,result);
 }
 static int slot_of(const MountPoint *point) {
-    if (!point || strncmp(point->data,"/savedata",9)) return -1;
-    int slot=atoi(point->data+9);
-    return slot>=0 && slot<SLOTS && slots[slot].used ? slot : -1;
+    if (!point || strnlen(point->data,sizeof(point->data))==sizeof(point->data) || strncmp(point->data,"/savedata",9)) return -1;
+    for (int slot=0;slot<SLOTS;++slot) {
+        char name[16];snprintf(name,sizeof(name),"/savedata%d",slot);
+        if (slots[slot].used && !strcmp(name,point->data)) return slot;
+    }
+    return -1;
 }
 static ABI int32_t save_umount(const MountPoint *point) {
     if (!initialized) return ERR_NOT_INITIALIZED;
@@ -339,7 +347,12 @@ static int compare(const void *a, const void *b) {
 }
 static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!cond || !result) return ERR_PARAMETER;
+    if (!cond || !result || cond->user<0 || cond->key>4 || cond->order>1 ||
+        (cond->title && !valid_name(cond->title->data,sizeof(cond->title->data))) ||
+        (cond->dir && strnlen(cond->dir->data,sizeof(cond->dir->data))==sizeof(cond->dir->data)) ||
+        (result->names_capacity && !result->names)) return ERR_PARAMETER;
+    result->hits=result->set_count=0;
+    pthread_mutex_lock(&lock);
     char base[600];
     root(cond->user,cond->title ? cond->title->data : NULL,base,sizeof(base));
     Entry *entries=NULL; size_t count=0, capacity=0;
@@ -348,10 +361,22 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
         size_t n=strlen(e->d_name);
         if (e->d_name[0]=='.' || n>=32 || (n>8 && !strcmp(e->d_name+n-8,".sce_sys"))) continue;
         if (cond->dir && cond->dir->data[0] && !like(e->d_name,cond->dir->data)) continue;
-        if (count==capacity) { capacity=capacity ? capacity*2 : 16; entries=realloc(entries,capacity*sizeof(*entries)); }
+        char host[640],meta[680];
+        struct stat st;
+        snprintf(host,sizeof(host),"%s/%s",base,e->d_name);
+        if(stat(host,&st)||!S_ISDIR(st.st_mode))continue;
+        snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
+        Param param;
+        if(read_param(meta,&param))continue;
+        if(count==capacity){
+            size_t next=capacity?capacity*2:16;
+            Entry *grown=next>SIZE_MAX/sizeof(*entries)?NULL:realloc(entries,next*sizeof(*entries));
+            if(!grown){closedir(d);free(entries);pthread_mutex_unlock(&lock);return ERR_INTERNAL;}
+            entries=grown;capacity=next;
+        }
+        memset(&entries[count],0,sizeof(entries[count]));
         snprintf(entries[count].name,32,"%s",e->d_name);
-        char meta[680]; snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,e->d_name);
-        read_param(meta,&entries[count].param);
+        entries[count].param=param;
         ++count;
     }
     if (d) closedir(d);
@@ -366,6 +391,7 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
     }
     result->set_count=set;
     free(entries);
+    pthread_mutex_unlock(&lock);
     return 0;
 }
 /* SaveDataMemory: one fixed-size blob per user/title. */
@@ -375,14 +401,16 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
     char base[600], dir[640];
     root(user,NULL,base,sizeof(base));
     snprintf(dir,sizeof(dir),"%s.memory",base);
-    if (make_dirs(dir)) return ERR_INTERNAL;
     pthread_mutex_lock(&lock);
     /* A failed setup must not leave the previous title/user blob active.
      * Never truncate an existing save just because opening it for update fails. */
-    memory_size=0;
+    memory_size=0;memory_user=-1;
+    if(make_dirs(dir)){pthread_mutex_unlock(&lock);return ERR_INTERNAL;}
+    snprintf(memory_meta,sizeof(memory_meta),"%s",dir);
     snprintf(memory_path,sizeof(memory_path),"%s/memory.dat",dir);
     FILE *f=fopen(memory_path,"r+b");
-    if (!f && errno==ENOENT) f=fopen(memory_path,"w+b");
+    int created=0;
+    if (!f && errno==ENOENT) {f=fopen(memory_path,"w+b");created=f!=NULL;}
     int32_t r=ERR_INTERNAL;
     if (f) {
         if (!save_seek(f,0,SEEK_END)) {
@@ -391,13 +419,13 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
         }
         if (fclose(f)) r=ERR_INTERNAL;
     }
-    if (!r && param && write_param(dir,param)) r=ERR_INTERNAL;
-    if (!r) memory_size=size;
+    if (!r && created) {Param empty={0};if(write_param(dir,param?param:&empty))r=ERR_INTERNAL;}
+    if (!r) {memory_size=size;memory_user=user;}
     pthread_mutex_unlock(&lock);
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
 }
-static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write) {
+static int32_t memory_io(int32_t user,void *buffer, uint64_t size, int64_t offset, int write) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!buffer || offset<0) return ERR_PARAMETER;
     /* BB_FILE_TIMING=1: the time of each call (runtime_file.c) */
@@ -406,7 +434,7 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     extern void runtime_file_note_time(const char *op,const char *what,uint64_t size,int64_t result,double start);
     const double timing_start=runtime_file_timing() ? runtime_file_clock_ms() : 0;
     pthread_mutex_lock(&lock);
-    if (!memory_size) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
+    if (!memory_size || user!=memory_user) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
     if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset || size>SIZE_MAX) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
     if (!size) { pthread_mutex_unlock(&lock); return 0; }
     FILE *f=fopen(memory_path,write?"r+b":"rb");
@@ -431,8 +459,8 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     if (timing_start) runtime_file_note_time(write ? "savemem_set" : "savemem_get","/savedata memory",size,r,timing_start);
     return r;
 }
-static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,0); }
-static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { (void)user; return memory_io(buffer,size,offset,1); }
+static ABI int32_t memory_get(int32_t user, void *buffer, uint64_t size, int64_t offset) { return memory_io(user,buffer,size,offset,0); }
+static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t offset) { return memory_io(user,buffer,size,offset,1); }
 /* God of War (2026-11-03): SaveDataMemory2 (SDK 4.5+) on the same blob, one slot. Layouts as the
  * SDK's: setup {option, user, size, icon size, param*, icon*, slot}, result {existed size},
  * get {user, data*, param*, icon*, slot}, set {user, data*, param*, icon*, count, slot},
@@ -457,15 +485,45 @@ static ABI int32_t memory_setup2(const MemorySetup2 *s, MemorySetupResult2 *resu
 }
 static ABI int32_t memory_get2(const MemoryGet2 *g) {
     if (!g) return ERR_PARAMETER;
-    return g->data ? memory_io(g->data->buf,g->data->size,g->data->offset,0) : 0;
+    if (!initialized) return ERR_NOT_INITIALIZED;
+    if(g->data){int32_t r=memory_io(g->user,g->data->buf,g->data->size,g->data->offset,0);if(r)return r;}
+    pthread_mutex_lock(&lock);
+    int32_t r=(!memory_size||g->user!=memory_user)?ERR_MEMORY_NOT_READY:0;
+    if(!r&&g->param&&read_param(memory_meta,g->param))r=ERR_INTERNAL;
+    if(!r&&g->icon){
+        Icon *icon=g->icon;icon->data_size=0;
+        char path[720];snprintf(path,sizeof(path),"%s/icon0.png",memory_meta);
+        FILE *f=fopen(path,"rb");
+        if(f){if(icon->buffer&&icon->buffer_size<=SIZE_MAX)
+            icon->data_size=fread((void*)icon->buffer,1,(size_t)icon->buffer_size,f);
+            fclose(f);}
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
 }
 static ABI int32_t memory_set2(const MemorySet2 *s) {
-    if (!s) return ERR_PARAMETER;
+    if (!s || s->count>1024) return ERR_PARAMETER;
+    if (!initialized) return ERR_NOT_INITIALIZED;
     for (uint32_t i=0; s->data && i<(s->count ? s->count : 1); ++i) {
-        const int32_t r=memory_io(s->data[i].buf,s->data[i].size,s->data[i].offset,1);
+        const int32_t r=memory_io(s->user,s->data[i].buf,s->data[i].size,s->data[i].offset,1);
         if (r) return r;
     }
-    return 0;
+    pthread_mutex_lock(&lock);
+    int32_t r=(!memory_size||s->user!=memory_user)?ERR_MEMORY_NOT_READY:0;
+    if(!r&&s->param&&write_param(memory_meta,s->param))r=ERR_INTERNAL;
+    if(!r&&s->icon){
+        const Icon *icon=s->icon;
+        if(!icon->buffer||icon->buffer_size>SIZE_MAX)r=ERR_PARAMETER;
+        else{
+            char path[720];snprintf(path,sizeof(path),"%s/icon0.png",memory_meta);
+            FILE *f=fopen(path,"wb");
+            if(!f)r=ERR_INTERNAL;
+            else{if(fwrite(icon->buffer,1,(size_t)icon->buffer_size,f)!=icon->buffer_size||save_flush(f))r=ERR_INTERNAL;
+                if(fclose(f))r=ERR_INTERNAL;}
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return r;
 }
 static ABI int32_t memory_sync(const void *sync) { (void)sync; return 0; } /* successful writes have already been flushed */
 static ABI int32_t event_result(const void *param, void *event) { (void)param; (void)event; return ERR_NOT_FOUND; }
