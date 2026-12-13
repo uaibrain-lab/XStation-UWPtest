@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -207,7 +210,12 @@ struct Info : InfoPersistent {
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
-        return *reinterpret_cast<const T*>(&FlatUserData()[sharp_idx]);
+        const auto flat = FlatUserData();
+        T result{};
+        if (sharp_idx <= flat.size() && sizeof(T) <= (flat.size() - sharp_idx) * sizeof(u32)) {
+            std::memcpy(&result, flat.data() + sharp_idx, sizeof(T));
+        }
+        return result;
     }
 
     /// bbport: the table pointer in user data register ptr_index is null (see ReadUdReg).
@@ -215,18 +223,21 @@ struct Info : InfoPersistent {
         if (ptr_index == IR::NumScalarRegs) {
             return false;
         }
+        const auto ud = UserData();
+        if (ptr_index >= ud.size() || ud.size() - ptr_index < 2) return true;
         u64 pointer;
-        std::memcpy(&pointer, &UserData()[ptr_index], sizeof(pointer));
+        std::memcpy(&pointer, ud.data() + ptr_index, sizeof(pointer));
         return (pointer & 0xFFFFFFFFFFFFULL) < 0x10000;
     }
 
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
-        T data;
+        T data{};
         const auto ud = UserData();
         const u32* base = ud.data();
         if (ptr_index != IR::NumScalarRegs) {
-            std::memcpy(&base, &ud[ptr_index], sizeof(base));
+            if (ptr_index >= ud.size() || ud.size() - ptr_index < 2) return data;
+            std::memcpy(&base, ud.data() + ptr_index, sizeof(base));
             base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
             // bbport: some draws leave the table pointer null (the SRT walker meets the same
             // loads at 0x0..0xc first). The GPU reads nothing there; here it crashed the game.
@@ -234,6 +245,8 @@ struct Info : InfoPersistent {
             if (VAddr(base) < 0x10000) {
                 return T{};
             }
+        } else if (dword_offset > ud.size() || sizeof(T) > (ud.size() - dword_offset) * sizeof(u32)) {
+            return data;
         }
         std::memcpy(&data, base + dword_offset, sizeof(T));
         return data;
@@ -246,7 +259,7 @@ struct Info : InfoPersistent {
             const u32 index = std::countr_zero(mask);
             ASSERT(bnd.user_data < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
             mask &= ~(1U << index);
-            push.ud_regs[bnd.user_data++] = ud[index];
+            push.ud_regs[bnd.user_data++] = index < ud.size() ? ud[index] : 0;
         }
     }
 
@@ -299,9 +312,13 @@ struct Info : InfoPersistent {
     }
 
     void RefreshFlatBuf() {
-        flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
+        // resize alone retains the previous draw's words if size is unchanged.
+        // Walkers can leave some words unwritten; never inherit those materials.
+        flattened_ud_buf.assign(std::max<u32>(NUM_USER_DATA_REGS, srt_info.flattened_bufsize_dw), 0);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
-        std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
+        std::array<u32, NUM_USER_DATA_REGS> padded_ud{};
+        std::copy_n(user_data.begin(), std::min(user_data.size(), padded_ud.size()), padded_ud.begin());
+        std::copy(padded_ud.begin(), padded_ud.end(), flattened_ud_buf.begin());
         if (srt_info.draw_value_out) {
             std::scoped_lock lock{srt_draw_lock};
             srt_draw_value_out[pgm_hash] = srt_info.draw_value_out;
@@ -309,9 +326,9 @@ struct Info : InfoPersistent {
         if (srt_info.walker_func) {
             if (srt_info.draw_value_in) {
                 const u32 draw[3]{DrawValueFor(srt_info.draw_value_in), 0, 0};
-                srt_info.walker_func(user_data.data(), flattened_ud_buf.data(), draw);
+                srt_info.walker_func(padded_ud.data(), flattened_ud_buf.data(), draw);
             } else {
-                srt_info.walker_func(user_data.data(), flattened_ud_buf.data(), srt_workgroup);
+                srt_info.walker_func(padded_ud.data(), flattened_ud_buf.data(), srt_workgroup);
             }
         }
     }
