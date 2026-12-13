@@ -624,6 +624,23 @@ static const InputConfig *active_config(void) {
     return loaded_config ? loaded_config : &default_config;
 }
 
+/* Detroit UWP: View = touchpad click; View + RB + right stick = finger swipe.
+ * Use the existing host ABI and suppress consumed controls only in gesture mode.
+ * The physical Xbox pad has no motion sensor; do not claim motion input. */
+static void detroit_uwp_touch(PadData *d) {
+    if (!d->connected || !(d->buttons & BTN_TOUCHPAD)) return;
+    d->touch_count=1;
+    if (d->buttons & BTN_R1) {
+        d->touches[0]=(PadTouch){
+            .x=(uint16_t)((uint32_t)d->right_x*1919u/255u),
+            .y=(uint16_t)((uint32_t)d->right_y*942u/255u),.id=0};
+        d->buttons &= ~(BTN_TOUCHPAD|BTN_R1);
+        d->right_x=d->right_y=128;
+    } else {
+        d->touches[0]=(PadTouch){.x=960,.y=471,.id=0};
+    }
+}
+
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -637,6 +654,7 @@ static void sample_host(PadData *d) {
         d->right_x=uwp.right_x; d->right_y=uwp.right_y;
         d->l2=uwp.l2; d->r2=uwp.r2;
         d->connected=uwp.connected;
+        detroit_uwp_touch(d);
         return;
     }
     SDL_Gamepad *g=current_gamepad();
@@ -663,7 +681,7 @@ static void sample_host(PadData *d) {
         InputOutput out=plain_buttons[i];
         if (button_output_held(&host,cfg,out)) d->buttons|=button_bit(out);
     }
-    /* OUT-003/OUT-004: l2/r2 carry both a button bit and an analog value. A gatilho físico
+    /* OUT-003/OUT-004: l2/r2 carry both a button bit and an analog value. A gatilho fÃ­sico
      * passes its own reading; a plain button/key bound to l2/r2 snaps the analog to 255,
      * matching the pre-existing keyboard behavior (KBD-006). */
     for (int i=0;i<cfg->table.binding_count[OUT_L2];++i) {
