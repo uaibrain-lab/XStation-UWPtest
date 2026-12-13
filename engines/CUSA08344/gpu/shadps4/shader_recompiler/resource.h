@@ -173,7 +173,8 @@ struct ImageResource {
 
     u32 NumBindings(const auto& info) const {
         const AmdGpu::Image tsharp = GetSharp(info);
-        return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex)
+        return (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex &&
+                tsharp.last_level >= tsharp.base_level)
                    ? (tsharp.last_level - tsharp.base_level + 1)
                    : 1;
     }
