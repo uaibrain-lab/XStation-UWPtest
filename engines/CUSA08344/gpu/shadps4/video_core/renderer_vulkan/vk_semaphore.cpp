@@ -172,14 +172,22 @@ void Semaphore::Wait(u64 tick) {
 
     // bbport: a lost device ends the wait (2026-11-02: the GPU hung, Dozen returned device lost
     // and this loop retried until the game's own watchdog quit a minute later, with no log).
-    vk::Result result;
-    while ((result = instance.GetDevice().waitSemaphores(&wait_info, kWaitTimeout)) !=
-           vk::Result::eSuccess) {
+    // Only a timeout is retryable. The previous loop retried every other
+    // Vulkan failure forever, even when the driver could not allocate memory.
+    for (;;) {
+        const vk::Result result = instance.GetDevice().waitSemaphores(&wait_info, kWaitTimeout);
+        if (result == vk::Result::eSuccess) break;
+        if (result == vk::Result::eTimeout) continue;
+        std::fprintf(stderr, "Detroit GPU wait failed: %s, timeline %s, completed %llu, requested %llu\n",
+                     vk::to_string(result).c_str(), Name(),
+                     static_cast<unsigned long long>(KnownGpuTick()),
+                     static_cast<unsigned long long>(tick));
+        std::fflush(stderr);
         if (result == vk::Result::eErrorDeviceLost) {
             instance.ReportDeviceLost("waiting for the GPU");
-            BbSubmitRingDump(KnownGpuTick(), tick); // BB_SUBMIT_RING (vk_rasterizer.cpp)
-            UNREACHABLE_MSG("Device lost while waiting for the GPU");
         }
+        BbSubmitRingDump(KnownGpuTick(), tick);
+        UNREACHABLE_MSG("Vulkan semaphore wait failed: {}", vk::to_string(result));
     }
     Refresh();
 }
