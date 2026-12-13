@@ -2765,36 +2765,45 @@ bool Rasterizer::IsComputeMetaClear(const Pipeline* pipeline) {
         return false;
     }
 
-    // Most of the time when a metadata is updated with a shader it gets cleared. It means
-    // we can skip the whole dispatch and update the tracked state instead. Also, it is not
-    // intended to be consumed and in such rare cases (e.g. HTile introspection, CRAA) we
-    // will need its full emulation anyways.
+    // Detroit: a mixed metadata and color/depth compute pass must run in
+    // full. The old shortcut returned after finding any metadata output,
+    // silently dropping all other outputs (including storage images).
     const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
-
-    // Assume if a shader reads metadata, it is a copy shader.
-    for (const auto& desc : info.buffers) {
-        const VAddr address = desc.GetSharp(info).base_address;
-        if (!desc.IsSpecial() && !desc.is_written && texture_cache.IsMeta(address)) {
+    if (info.uses_dma || info.has_bitwise_xor) {
+        return false;
+    }
+    for (const auto& image : info.images) {
+        if (image.is_written || image.is_atomic) {
             return false;
         }
     }
 
-    // Metadata surfaces are tiled and thus need address calculation to be written properly.
-    // If a shader wants to encode HTILE, for example, from a depth image it will have to compute
-    // proper tile address from dispatch invocation id. This address calculation contains an xor
-    // operation so use it as a heuristic for metadata writes that are probably not clears.
-    if (!info.has_bitwise_xor) {
-        // Assume if a shader writes metadata without address calculation, it is a clear shader.
-        for (const auto& desc : info.buffers) {
-            const VAddr address = desc.GetSharp(info).base_address;
-            if (!desc.IsSpecial() && desc.is_written && texture_cache.ClearMeta(address)) {
-                // Assume all slices were updates
-                LOG_TRACE(Render_Vulkan, "Metadata update skipped");
-                return true;
+    VAddr target{};
+    bool found = false;
+    for (const auto& desc : info.buffers) {
+        if (desc.IsSpecial()) {
+            if (desc.is_written) {
+                return false;
             }
+            continue;
         }
+        const VAddr address = desc.GetSharp(info).base_address;
+        const bool meta = texture_cache.IsMeta(address);
+        if (!desc.is_written) {
+            if (meta) return false;
+            continue;
+        }
+        // Only a single metadata-only output is eligible. Do not mutate
+        // the texture cache until all possible side effects are checked.
+        if (!meta || found) return false;
+        target = address;
+        found = true;
     }
-    return false;
+    if (!found || !texture_cache.ClearMeta(target)) {
+        return false;
+    }
+    LOG_TRACE(Render_Vulkan, "Metadata-only update skipped");
+    return true;
 }
 
 bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
