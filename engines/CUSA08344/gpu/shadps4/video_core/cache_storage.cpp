@@ -21,11 +21,18 @@
 
 namespace {
 
+// One lock owns both the queue and its wake predicate. The old split-lock
+// request counter raced with producers and the IO worker.
 std::mutex submit_mutex{};
-u32 num_requests{};
 std::condition_variable_any request_cv{};
 std::queue<std::packaged_task<void()>> req_queue{};
-std::mutex m_request{};
+bool accepting_requests{};
+constexpr u64 MaxCacheBlobBytes = 64ull << 20;
+
+template <typename T>
+bool ValidBlobSize(u64 bytes) {
+    return bytes != 0 && bytes <= MaxCacheBlobBytes && bytes % sizeof(T) == 0;
+}
 
 mz_zip_archive zip_ar{};
 bool ar_is_read_only{true};
@@ -37,34 +44,22 @@ namespace Storage {
 void ProcessIO(const std::stop_token& stoken) {
     Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
 
-    while (!stoken.stop_requested()) {
+    for (;;) {
+        std::packaged_task<void()> request{};
         {
             std::unique_lock lk{submit_mutex};
-            Common::CondvarWait(request_cv, lk, stoken, [&] { return num_requests; });
-        }
-
-        if (stoken.stop_requested()) {
-            break;
-        }
-
-        while (num_requests) {
-            std::packaged_task<void()> request{};
-            {
-                std::scoped_lock lock{m_request};
-                if (req_queue.empty()) {
-                    continue;
-                }
-                request = std::move(req_queue.front());
-                req_queue.pop();
+            Common::CondvarWait(request_cv, lk, stoken, [&] {
+                return !req_queue.empty() || !accepting_requests;
+            });
+            if (req_queue.empty()) {
+                if (stoken.stop_requested() || !accepting_requests) return;
+                continue;
             }
-
-            if (request.valid()) {
-                request();
-                request.get_future().wait();
-            }
-
-            --num_requests;
+            request = std::move(req_queue.front());
+            req_queue.pop();
         }
+        // Finish queued writes before Close finalizes the archive.
+        if (request.valid()) request();
     }
 }
 
@@ -120,6 +115,10 @@ void DataBase::Open() {
         }
     }
 
+    {
+        std::scoped_lock lk{submit_mutex};
+        accepting_requests = true;
+    }
     io_worker = std::jthread{ProcessIO};
     opened = true;
 }
@@ -129,7 +128,12 @@ void DataBase::Close() {
         return;
     }
 
+    {
+        std::scoped_lock lk{submit_mutex};
+        accepting_requests = false;
+    }
     io_worker.request_stop();
+    request_cv.notify_all();
     io_worker.join();
 
     if (EmulatorSettings.IsPipelineCacheArchived()) {
@@ -143,6 +147,7 @@ void DataBase::Close() {
 
 template <typename T>
 bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector<T>&& v) {
+    if (v.empty() || v.size() > MaxCacheBlobBytes / sizeof(T)) return false;
     {
         auto request = std::packaged_task<void()>{[=]() {
             auto path{path_};
@@ -164,19 +169,22 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                 {
                     const auto file = IOFile{temp, FileAccessMode::Create};
                     if (!file.IsOpen() || file.Write(v) != v.size()) {
+                        LOG_WARNING(Render, "Incomplete shader cache write: {}", temp.string());
                         return;
                     }
                 }
                 std::error_code error;
                 std::filesystem::rename(temp, path, error);
+                if (error) {
+                    LOG_WARNING(Render, "Shader cache replacement failed: {}", error.message());
+                    std::filesystem::remove(temp, error);
+                }
             }
         }};
-        std::scoped_lock lock{m_request};
+        std::scoped_lock lock{submit_mutex};
+        if (!accepting_requests) return false;
         req_queue.emplace(std::move(request));
     }
-
-    std::scoped_lock lk{submit_mutex};
-    ++num_requests;
     request_cv.notify_one();
     return true;
 }
@@ -184,6 +192,7 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
 template <typename T>
 void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
     using namespace Common::FS;
+    v.clear();
     path.replace_extension(GetBlobFileExtension(type));
     if (EmulatorSettings.IsPipelineCacheArchived()) {
         int index{-1};
@@ -193,13 +202,24 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
             return;
         }
         mz_zip_archive_file_stat stat{};
-        mz_zip_reader_file_stat(&zip_ar, index, &stat);
-        v.resize(stat.m_uncomp_size / sizeof(T));
-        mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0);
+        if (!mz_zip_reader_file_stat(&zip_ar, index, &stat) ||
+            !ValidBlobSize<T>(stat.m_uncomp_size)) {
+            LOG_WARNING(Render, "Invalid shader cache archive entry: {}", path.string());
+            return;
+        }
+        v.resize(static_cast<size_t>(stat.m_uncomp_size / sizeof(T)));
+        if (!mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0))
+            v.clear();
     } else {
         const auto file = IOFile{path, FileAccessMode::Read};
-        v.resize(file.GetSize() / sizeof(T));
-        file.Read(v);
+        if (!file.IsOpen()) return;
+        const u64 bytes = file.GetSize();
+        if (!ValidBlobSize<T>(bytes)) {
+            LOG_WARNING(Render, "Invalid shader cache blob size: {}", path.string());
+            return;
+        }
+        v.resize(static_cast<size_t>(bytes / sizeof(T)));
+        if (file.Read(v) != v.size()) v.clear();
     }
 }
 
@@ -253,10 +273,11 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
             mz_zip_reader_get_filename(&zip_ar, index, file_name.data(), file_name.size());
             if (std::string{file_name.data()}.ends_with(ext)) {
                 mz_zip_archive_file_stat stat{};
-                mz_zip_reader_file_stat(&zip_ar, index, &stat);
-                std::vector<u8> data(stat.m_uncomp_size);
-                mz_zip_reader_extract_to_mem(&zip_ar, index, data.data(), data.size(), 0);
-                func(std::move(data));
+                if (!mz_zip_reader_file_stat(&zip_ar, index, &stat) ||
+                    !ValidBlobSize<u8>(stat.m_uncomp_size)) continue;
+                std::vector<u8> data(static_cast<size_t>(stat.m_uncomp_size));
+                if (mz_zip_reader_extract_to_mem(&zip_ar, index, data.data(), data.size(), 0))
+                    func(std::move(data));
             }
         }
     } else {
@@ -265,9 +286,10 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                 using namespace Common::FS;
                 const auto& file = IOFile{file_name, FileAccessMode::Read};
                 if (file.IsOpen()) {
-                    std::vector<u8> data(file.GetSize());
-                    file.Read(data);
-                    func(std::move(data));
+                    const u64 bytes = file.GetSize();
+                    if (!ValidBlobSize<u8>(bytes)) continue;
+                    std::vector<u8> data(static_cast<size_t>(bytes));
+                    if (file.Read(data) == data.size()) func(std::move(data));
                 }
             }
         }
