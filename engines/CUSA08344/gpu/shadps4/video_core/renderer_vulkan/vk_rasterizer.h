@@ -154,6 +154,7 @@ public:
 
     u64 Flush();
     void Finish();
+    bool ReadGuestOcclusion(u64& count);
     void OnSubmit();
 
     PipelineCache& GetPipelineCache() {

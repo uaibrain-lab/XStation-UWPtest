@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <set>
 #include <tuple>
 #include <string>
@@ -1356,8 +1357,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
                         u64* const first = results;
+                        u64 measured{};
+                        const bool real = rasterizer && rasterizer->ReadGuestOcclusion(measured);
+                        // Vulkan reports a single aggregate rather than PS4 per-RB counts.
+                        // Put the measured total in one slot; the sum across RBs is preserved.
                         for (s32 i = 0; i < num_counter_pairs; ++i, results += 2) {
-                            *results = pixel_counter | OcclusionCounterValidMask;
+                            const u64 count = real ? (i == 0 ? measured : 0) : pixel_counter;
+                            std::atomic_ref<u64>{*results}.store(
+                                (count & ~OcclusionCounterValidMask) | OcclusionCounterValidMask,
+                                std::memory_order_release);
                         }
                         pixel_counter += OcclusionCounterStep;
                         // Spider-Man port (2026-11-05), BB_ZPASS_TRACE=1: the game's render thread waits

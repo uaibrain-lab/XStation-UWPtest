@@ -1410,7 +1410,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    scheduler.BeginRendering(state, true);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -1573,7 +1573,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
-    scheduler.BeginRendering(state);
+    scheduler.BeginRendering(state, true);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
@@ -2243,6 +2243,16 @@ u64 Rasterizer::Flush() {
 void Rasterizer::Finish() {
     DrainDrawPipe();
     scheduler.Finish();
+}
+
+bool Rasterizer::ReadGuestOcclusion(u64& count) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_REAL_OCCLUSION");
+        return env && env[0] == '1';
+    }();
+    if (!enabled) return false;
+    DrainDrawPipe();
+    return scheduler.ReadGuestOcclusion(count);
 }
 
 void Rasterizer::OnSubmit() {
@@ -4783,6 +4793,11 @@ namespace Vulkan {
 // BB_SKIP_EMPTY_DRAWS=0 draws them. With BB_FRAME_STATS=1 each new shader pair that
 // qualifies is printed once, skipped or not.
 bool Rasterizer::SkipOutputlessDraw(const GraphicsPipeline* pipeline) {
+    static const bool real = [] {
+        const char* env = std::getenv("BB_REAL_OCCLUSION");
+        return env && env[0] == '1';
+    }();
+    if (real) return false; // these draws contribute to actual occlusion counts
     static const bool skip = [] {
         const char* value = std::getenv("BB_SKIP_EMPTY_DRAWS");
         return !value || value[0] != '0';

@@ -93,6 +93,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording, vk::Queu
 }
 
 Scheduler::~Scheduler() {
+    if (occlusion_pool) WaitSubmitted();
     if (recorder_thread.joinable()) {
         SyncRecording();
         recorder_thread.request_stop();
@@ -126,11 +127,54 @@ void Scheduler::BindHostDescriptors(vk::CommandBuffer cmdbuf, vk::PipelineBindPo
     cmdbuf.bindDescriptorSets(bind_point, layout, 0, set, {});
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
-    if (is_rendering && render_state == new_state) {
+bool Scheduler::ReadGuestOcclusion(u64& count) {
+    if (occlusion_failed) return false;
+    if (!occlusion_pool) {
+        if (!instance.IsPreciseOcclusionSupported()) return false;
+        auto result = instance.GetDevice().createQueryPoolUnique({
+            .queryType = vk::QueryType::eOcclusion, .queryCount = OcclusionCapacity});
+        if (result.result != vk::Result::eSuccess) {
+            occlusion_failed = true;
+            LOG_WARNING(Render_Vulkan, "Cannot allocate real occlusion query pool");
+            return false;
+        }
+        occlusion_pool = std::move(result.value);
+    }
+    EndRendering();
+    if (occlusion_count) {
+        Finish();
+        std::array<u64, OcclusionCapacity> samples{};
+        const auto result = instance.GetDevice().getQueryPoolResults(
+            *occlusion_pool, 0, occlusion_count, occlusion_count * sizeof(u64),
+            samples.data(), sizeof(u64), vk::QueryResultFlagBits::e64);
+        if (result != vk::Result::eSuccess) {
+            LOG_ERROR(Render_Vulkan, "Real occlusion results unavailable: {}", vk::to_string(result));
+            occlusion_failed = true;
+            return false;
+        }
+        for (u32 i = 0; i < occlusion_count; ++i) occlusion_total += samples[i];
+        occlusion_count = 0;
+    }
+    count = occlusion_total;
+    return true;
+}
+
+void Scheduler::BeginRendering(const RenderState& new_state, bool guest_draw) {
+    bool want_query = guest_draw && occlusion_pool && !occlusion_failed;
+    if (is_rendering && render_state == new_state && occlusion_active == want_query) {
         return;
     }
     EndRendering();
+    if (want_query && occlusion_count == OcclusionCapacity) {
+        u64 ignored{};
+        want_query = ReadGuestOcclusion(ignored);
+    }
+    const auto pool = want_query ? *occlusion_pool : vk::QueryPool{};
+    const u32 query = occlusion_count;
+    if (want_query) {
+        ++occlusion_count;
+        Record([pool, query](vk::CommandBuffer cmdbuf) { cmdbuf.resetQueryPool(pool, query, 1); });
+    }
     is_rendering = true;
     render_state = new_state;
 
@@ -181,6 +225,8 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
 
     if (!recording_threaded) {
         current_cmdbuf.beginRendering(rendering_info);
+        if (want_query) current_cmdbuf.beginQuery(pool, query, vk::QueryControlFlagBits::ePrecise);
+        occlusion_active = want_query;
         return;
     }
     // The attachment infos live on this stack frame: the recorded closure keeps copies.
@@ -195,11 +241,23 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         }
         cmdbuf.beginRendering(info);
     });
+    if (want_query) {
+        Record([pool, query](vk::CommandBuffer cmdbuf) {
+            cmdbuf.beginQuery(pool, query, vk::QueryControlFlagBits::ePrecise);
+        });
+    }
+    occlusion_active = want_query;
 }
 
 void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
+    }
+    if (occlusion_active) {
+        const auto pool = *occlusion_pool;
+        const u32 query = occlusion_count - 1;
+        Record([pool, query](vk::CommandBuffer cmdbuf) { cmdbuf.endQuery(pool, query); });
+        occlusion_active = false;
     }
     is_rendering = false;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });

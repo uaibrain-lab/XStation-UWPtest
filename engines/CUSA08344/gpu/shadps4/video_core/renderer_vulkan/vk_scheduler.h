@@ -728,7 +728,10 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state, bool guest_draw = false);
+
+    /// Experimental cumulative Vulkan occlusion count for guest draws.
+    bool ReadGuestOcclusion(u64& count);
 
     /// Ends current rendering scope.
     void EndRendering();
@@ -980,6 +983,12 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    static constexpr u32 OcclusionCapacity = 512;
+    vk::UniqueQueryPool occlusion_pool;
+    u32 occlusion_count = 0;
+    u64 occlusion_total = 0;
+    bool occlusion_active = false;
+    bool occlusion_failed = false;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;
