@@ -92,7 +92,7 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
 
 void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
                            const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size == 64) {
+    if (program.info.hw_stage != HwStage::Compute || profile.subgroup_size != 32) {
         return;
     }
 
@@ -244,8 +244,14 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
 
     const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
-    const u32 scratch_size =
-        (Common::AlignUp(num_threads, 64) / profile.subgroup_size) * sizeof(u32);
+    // Each invocation owns a word. The old lowering wrote the same
+    // non-atomic shared word from all 32 invocations, which is a data race.
+    const u32 scratch_size = num_threads * sizeof(u32);
+    if (scratch_base > profile.max_shared_memory_size ||
+        scratch_size > profile.max_shared_memory_size - scratch_base) {
+        LOG_WARNING(Render_Recompiler, "Insufficient shared memory for safe wave64 lowering");
+        return;
+    }
     program.info.shared_memory_scratch_size =
         scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
 
@@ -253,39 +259,34 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
         IR::IREmitter ir{*inst->GetParent(), IR::Block::InstructionList::s_iterator_to(*inst)};
         const IR::U32 invocation_index = ir.GetAttributeU32(IR::Attribute::LocalInvocationIndex);
-        const IR::U32 subgroup_id = ir.ShiftRightLogical(invocation_index, ir.Imm32(5));
-        // bbport (Uncharted 2026-11-04, ported 2026-11-05): on 64-lane subgroups (the Xbox) each
-        // 32-thread half addresses its own lanes (LaneId & 32 is 0 on 32-lane hardware).
-        const IR::U32 half_base = ir.BitwiseAnd(ir.LaneId(), ir.Imm32(~31u));
+        const IR::U32 wave_base = ir.BitwiseAnd(invocation_index, ir.Imm32(~63u));
+        const auto scratch_at = [&](const IR::U32& index) -> IR::U32 {
+            return ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(index, ir.Imm32(2u)));
+        };
+        const IR::U32 own_offset = scratch_at(invocation_index);
+        // Never form an out-of-bounds shared load, even in a partially
+        // populated final wave. A nonexistent lane contributes zero.
+        const auto read_lane = [&](const IR::U32& index) -> IR::U32 {
+            const IR::U32 safe_index = ir.UMin(index, ir.Imm32(num_threads - 1));
+            const IR::U32 value{ir.LoadShared(32, false, scratch_at(safe_index))};
+            return IR::U32{ir.Select(ir.ILessThan(index, ir.Imm32(num_threads), false),
+                                     value, ir.Imm32(0u))};
+        };
         if (inst->GetOpcode() == IR::Opcode::Ballot) {
             const IR::U64 full = ir.Ballot(IR::U1{inst->Arg(0)});
-            const IR::U32 mask_low = IR::U32{ir.CompositeExtract(
-                ir.UnpackUint2x32(IR::U64{ir.ShiftRightLogical(full, half_base)}), 0)};
-            const IR::U32 offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
-            ir.WriteShared(32, mask_low, offset);
+            const IR::U32 mask_low{ir.CompositeExtract(ir.UnpackUint2x32(full), 0)};
+            ir.WriteShared(32, mask_low, own_offset);
             ir.Barrier();
-            // God of War port (2026-11-03): the two 32-lane halves read as two 32-bit values, not
-            // one 64-bit value over the same bytes: that aliasing needs
-            // VK_KHR_workgroup_memory_explicit_layout, which Dozen lacks (the shader was invalid
-            // SPIR-V once the game's own shared memory was 32-bit too).
-            const IR::U32 pair = ir.BitwiseAnd(offset, ir.Imm32(~7u));
-            const IR::U32 low = IR::U32{ir.LoadShared(32, false, pair)};
-            const IR::U32 high = IR::U32{ir.LoadShared(32, false, ir.IAdd(pair, ir.Imm32(4u)))};
+            const IR::U32 low = read_lane(wave_base);
+            const IR::U32 high = read_lane(ir.IAdd(wave_base, ir.Imm32(32u)));
             const IR::U64 mask = ir.PackUint2x32(ir.CompositeConstruct(low, high));
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(mask);
         } else if (inst->GetOpcode() == IR::Opcode::ReadLane) {
-            const IR::U32 lane32 = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(31));
-            const IR::U32 half = ir.ShiftRightLogical(IR::U32{inst->Arg(1)}, ir.Imm32(5u));
-            const IR::U32 offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
-            ir.WriteShared(32, ir.Shuffle(IR::U32{inst->Arg(0)}, ir.IAdd(half_base, lane32)), offset);
+            const IR::U32 lane = ir.BitwiseAnd(IR::U32{inst->Arg(1)}, ir.Imm32(63u));
+            ir.WriteShared(32, IR::U32{inst->Arg(0)}, own_offset);
             ir.Barrier();
-            const IR::U32 value =
-                IR::U32{ir.LoadShared(32, false,
-                                      ir.IAdd(ir.BitwiseAnd(offset, ir.Imm32(~7u)),
-                                              ir.ShiftLeftLogical(half, ir.Imm32(2u))))};
+            const IR::U32 value = read_lane(ir.IAdd(wave_base, lane));
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(value);
         } else if (inst->GetOpcode() == IR::Opcode::InverseBallot) {
@@ -298,12 +299,9 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 ir.ShiftRightLogical(word, ir.BitwiseAnd(lane, ir.Imm32(31u))), ir.Imm32(1u))};
             inst->ReplaceUsesWithAndRemove(ir.INotEqual(bit, ir.Imm32(0u)));
         } else if (inst->GetOpcode() == IR::Opcode::ReadFirstLane) {
-            const IR::U32 offset =
-                ir.IAdd(ir.Imm32(scratch_base), ir.ShiftLeftLogical(subgroup_id, ir.Imm32(2u)));
-            ir.WriteShared(32, ir.ReadLane(IR::U32{inst->Arg(0)}, ir.Imm32(0u)), offset);
+            ir.WriteShared(32, IR::U32{inst->Arg(0)}, own_offset);
             ir.Barrier();
-            const IR::U32 value =
-                IR::U32{ir.LoadShared(32, false, ir.BitwiseAnd(offset, ir.Imm32(~7u)))};
+            const IR::U32 value = read_lane(wave_base);
             ir.Barrier();
             inst->ReplaceUsesWithAndRemove(value);
         } else if (inst->GetOpcode() == IR::Opcode::GetAttributeU32 &&
