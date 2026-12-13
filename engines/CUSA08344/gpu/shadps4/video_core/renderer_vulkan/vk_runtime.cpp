@@ -589,9 +589,26 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
 }
 
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
-                               const VideoCore::SubresourceRange& sub_range) {
+                               const VideoCore::SubresourceRange& sub_range,
+                               vk::ImageAspectFlags requested) {
+    const auto aspects = src->aspect_mask & dst->aspect_mask & requested;
+    const u32 first = sub_range.base.layer;
+    const u32 layers = std::min(src->info.resources.layers, dst->info.resources.layers);
+    const u32 width = std::min(src->info.size.width, dst->info.size.width);
+    const u32 height = std::min(src->info.size.height, dst->info.size.height);
+    if (!aspects || first >= layers || !sub_range.extent.layers || !width || !height ||
+        src->GetImage() == dst->GetImage()) {
+        return;
+    }
+    // Vulkan copies require equal sample counts and compatible formats.
+    // A depth resolve/conversion is not a raw depth-stencil copy.
+    if (src->backing->num_samples != dst->backing->num_samples ||
+        src->info.pixel_format != dst->info.pixel_format) {
+        LOG_WARNING(Render_Vulkan, "Unsupported depth/stencil copy format or sample count");
+        return;
+    }
+    const u32 count = std::min<u32>(sub_range.extent.layers, layers - first);
     scheduler.EndRendering();
-
     bool needs_flush =
         Transit(src, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy,
                 vk::AccessFlagBits2::eTransferRead);
@@ -600,33 +617,25 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
     if (needs_flush) {
         FlushBarriers();
     }
-
-    const auto aspect_mask = src->aspect_mask & dst->aspect_mask;
-
-    const vk::ImageCopy region = {
-        .srcSubresource{
-            .aspectMask = aspect_mask,
-            .mipLevel = 0,
-            .baseArrayLayer = sub_range.base.layer,
-            .layerCount = sub_range.extent.layers,
-        },
-        .srcOffset = {0, 0, 0},
-        .dstSubresource{
-            .aspectMask = aspect_mask,
-            .mipLevel = 0,
-            .baseArrayLayer = sub_range.base.layer,
-            .layerCount = sub_range.extent.layers,
-        },
-        .dstOffset = {0, 0, 0},
-        .extent = {dst->info.size.width, dst->info.size.height, 1},
-    };
-
-    scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
-                      region](vk::CommandBuffer cmdbuf) {
-        cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
-                         vk::ImageLayout::eTransferDstOptimal, region);
-    });
-
+    // VkImageCopy uses one aspect per region for depth/stencil formats.
+    // Copy only the planes requested by DB_RENDER_OVERRIDE.
+    for (const auto aspect : {vk::ImageAspectFlagBits::eDepth, vk::ImageAspectFlagBits::eStencil}) {
+        if (!(aspects & aspect)) continue;
+        const vk::ImageCopy region = {
+            .srcSubresource{.aspectMask = aspect, .mipLevel = 0,
+                            .baseArrayLayer = first, .layerCount = count},
+            .srcOffset = {0, 0, 0},
+            .dstSubresource{.aspectMask = aspect, .mipLevel = 0,
+                            .baseArrayLayer = first, .layerCount = count},
+            .dstOffset = {0, 0, 0},
+            .extent = {width, height, 1},
+        };
+        scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                          region](vk::CommandBuffer cmdbuf) {
+            cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+                             vk::ImageLayout::eTransferDstOptimal, region);
+        });
+    }
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }

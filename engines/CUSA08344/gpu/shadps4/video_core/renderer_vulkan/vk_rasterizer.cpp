@@ -4191,14 +4191,19 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 
     VideoCore::SubresourceRange sub_range;
     sub_range.base.layer = Regs().depth_view.slice_start;
-    sub_range.extent.layers = Regs().depth_view.NumSlices() - sub_range.base.layer;
+    const u32 end_slice = regs.depth_view.NumSlices();
+    if (end_slice <= sub_range.base.layer) return;
+    sub_range.extent.layers = end_slice - sub_range.base.layer;
 
     ScopeMarkerBegin(fmt::format(
         "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
         regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
         regs.depth_buffer.StencilWriteAddress()));
 
-    runtime.CopyDepthStencil(&read_image, &write_image, sub_range);
+    vk::ImageAspectFlags requested{};
+    if (is_depth) requested |= vk::ImageAspectFlagBits::eDepth;
+    if (is_stencil) requested |= vk::ImageAspectFlagBits::eStencil;
+    runtime.CopyDepthStencil(&read_image, &write_image, sub_range, requested);
 
     ScopeMarkerEnd();
 }
