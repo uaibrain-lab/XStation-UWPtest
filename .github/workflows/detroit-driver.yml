@@ -1,0 +1,58 @@
+name: Detroit graphics driver build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'graphics/mesa/**'
+      - 'build/build-mesa.sh'
+      - '.github/workflows/detroit-driver.yml'
+permissions:
+  contents: read
+concurrency:
+  group: detroit-driver-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dozen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 ninja-build pkg-config python3-venv curl xz-utils bison flex
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          python3 -m venv "$RUNNER_TEMP/mesa-tools"
+          "$RUNNER_TEMP/mesa-tools/bin/pip" install -r graphics/mesa/requirements.txt
+      - name: Build Detroit Dozen
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          MESON="$RUNNER_TEMP/mesa-tools/bin/meson" bash build/build-mesa.sh CUSA08344 3 2>&1 | tee out/detroit-driver-build.log
+          test -s out/mesa/CUSA08344/vulkan_dzn.dll
+          sha256sum out/mesa/CUSA08344/vulkan_dzn.dll > out/detroit-driver-sha256.txt
+          x86_64-w64-mingw32-objdump -p out/mesa/CUSA08344/vulkan_dzn.dll > out/detroit-driver-pe.txt
+          grep -q 'dzn_uwp_set_presenter' out/detroit-driver-pe.txt
+      - name: Upload driver build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: detroit-driver-evidence
+          path: |
+            out/detroit-driver-*.txt
+            out/detroit-driver-*.log
+            out/mesa/shared/build/meson-logs/meson-log.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: detroit-dozen-x64
+          path: out/mesa/CUSA08344/vulkan_dzn.dll
+          if-no-files-found: error
+          retention-days: 7
