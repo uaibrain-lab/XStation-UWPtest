@@ -3,6 +3,10 @@
 
 #include "bbport_toggles.h"
 #include <set>
+#include <atomic>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <cstring>
 #include <algorithm>
 #include <limits>
@@ -37,6 +41,7 @@ using namespace Xbyak::util;
 
 static Xbyak::CodeGenerator g_srt_codegen(32_MB);
 static const u8* g_srt_codegen_start = nullptr;
+static std::atomic<size_t> g_srt_published_size{0};
 /// bbport: walkers are generated into the one buffer by background shader translations too
 /// (BB_ASYNC_SHADERS) and copied in by cache loads: one writer at a time.
 static std::mutex g_srt_codegen_mutex;
@@ -70,6 +75,7 @@ PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
     const auto func_addr = (PFN_SrtWalker)g_srt_codegen.getCurr();
     g_srt_codegen.db(ptr, size);
     g_srt_codegen.ready();
+    g_srt_published_size.store(g_srt_codegen.getSize(), std::memory_order_release);
     return func_addr;
 }
 
@@ -105,9 +111,11 @@ static void DumpSrtProgram(const Shader::Info& info, const u8* code, size_t code
 static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
     // Only handle if the fault address is within the SRT code range
     const u8* code_start = g_srt_codegen_start;
-    const u8* code_end = code_start + g_srt_codegen.getSize();
-    const void* code = Common::GetRip(context);
-    if (code < code_start || code >= code_end) {
+    const size_t published = g_srt_published_size.load(std::memory_order_acquire);
+    const auto code = Common::GetRip(context);
+    const uintptr_t pc = reinterpret_cast<uintptr_t>(code);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(code_start);
+    if (!published || pc < start || pc - start >= published) {
         return false; // Not in SRT code range
     }
     // bbport: walks ahead of the game (draw preparation workers, the recording thread's table
@@ -118,6 +126,31 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
         return false;
     }
 
+#ifdef _WIN32
+    // A temporarily invalid guest table is not a permanent property of
+    // its shader. Emulate only the faulting load, preserving the JIT code
+    // for later draws and preventing concurrent instruction patch races.
+    if (Common::IsWriteError(context)) return false;
+    ZydisDecodedInstruction instruction{};
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
+    const size_t available = std::min<size_t>(15, published - (pc - start));
+    const ZyanStatus status = Common::Decoder::Instance()->decodeInstruction(
+        instruction, operands, const_cast<void*>(code), available);
+    if (!ZYAN_SUCCESS(status) || !instruction.length ||
+        instruction.mnemonic != ZYDIS_MNEMONIC_MOV ||
+        operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) {
+        return false;
+    }
+    auto* regs = static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord;
+    switch (operands[0].reg.value) {
+    case ZYDIS_REGISTER_RDI: regs->Rdi = 0; break;
+    case ZYDIS_REGISTER_R10D: regs->R10 = 0; break;
+    default: return false;
+    }
+    regs->Rip += instruction.length;
+    return true;
+#else
     // bbport: upstream walks on one thread. With several, a thread that faulted on the mov
     // found the xor another thread had just written and the ASSERT below stopped the game
     // ("SrtWalkerSignalHandler: Assertion Failed!", code 23 while loading an area). One
@@ -181,6 +214,7 @@ static bool SrtWalkerSignalHandler(void* context, void* fault_address) {
                 fault_address);
 
     return true;
+#endif
 }
 
 using namespace Shader;
@@ -1367,6 +1401,7 @@ static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
 
     c.ret();
     c.ready();
+    g_srt_published_size.store(c.getSize(), std::memory_order_release);
 
     info.srt_info.workgroup_dependent = pass_info.workgroup_mask;
     info.srt_info.draw_value_in = pass_info.draw_value_in;
