@@ -62,6 +62,20 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_AND_B32(NegateMode::Src1, inst);
         case Opcode::S_ANDN2_B64:
             return S_AND_B64(NegateMode::Src1, inst);
+        case Opcode::S_ORN2_B32:
+        case Opcode::S_NOR_B32:
+        case Opcode::S_XNOR_B32: {
+            const IR::U32 lhs{GetSrc(inst.src[0])};
+            const IR::U32 rhs{GetSrc(inst.src[1])};
+            const IR::U32 result = inst.opcode == Opcode::S_ORN2_B32
+                ? IR::U32{ir.BitwiseOr(lhs, ir.BitwiseNot(rhs))}
+                : inst.opcode == Opcode::S_NOR_B32
+                    ? IR::U32{ir.BitwiseNot(ir.BitwiseOr(lhs, rhs))}
+                    : IR::U32{ir.BitwiseNot(ir.BitwiseXor(lhs, rhs))};
+            SetDst(inst.dst[0], result);
+            ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+            return;
+        }
         case Opcode::S_ORN2_B64:
             return S_OR_B64(NegateMode::Src1, false, inst);
         case Opcode::S_NAND_B32:
@@ -106,12 +120,53 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_MOV(inst);
         case Opcode::S_MOV_B64:
             return S_MOV_B64(inst);
+        case Opcode::S_CMOV_B32: {
+            const IR::U32 src{GetSrc(inst.src[0])}, old{GetSrc(inst.dst[0])};
+            SetDst(inst.dst[0], IR::U32{ir.Select(ir.GetScc(), src, old)});
+            return;
+        }
+        case Opcode::S_CMOV_B64: {
+            const IR::U64 src{GetSrc64(inst.src[0])}, old{GetSrc64(inst.dst[0])};
+            SetDst64(inst.dst[0], IR::U64{ir.Select(ir.GetScc(), src, old)});
+            return;
+        }
         case Opcode::S_NOT_B64:
             return S_NOT_B64(inst);
         case Opcode::S_WQM_B64:
             break;
         case Opcode::S_BREV_B32:
             return S_BREV_B32(inst);
+        case Opcode::S_BREV_B64: {
+            const IR::Value words = ir.UnpackUint2x32(GetSrc64(inst.src[0]));
+            const IR::U32 lo{ir.CompositeExtract(words, 0)}, hi{ir.CompositeExtract(words, 1)};
+            SetDst64(inst.dst[0], ir.PackUint2x32(
+                ir.CompositeConstruct(ir.BitReverse(hi), ir.BitReverse(lo))));
+            return;
+        }
+        case Opcode::S_BCNT0_I32_B32:
+        case Opcode::S_BCNT0_I32_B64: {
+            const IR::U32 result = inst.opcode == Opcode::S_BCNT0_I32_B32
+                ? ir.BitCount(ir.BitwiseNot(GetSrc(inst.src[0])))
+                : ir.BitCount(ir.BitwiseNot(GetSrc64(inst.src[0])));
+            SetDst(inst.dst[0], result);
+            ir.SetScc(ir.INotEqual(result, ir.Imm32(0)));
+            return;
+        }
+        case Opcode::S_FF0_I32_B32:
+        case Opcode::S_FF0_I32_B64: {
+            const IR::U32 result = inst.opcode == Opcode::S_FF0_I32_B32
+                ? ir.FindILsb(ir.BitwiseNot(GetSrc(inst.src[0])))
+                : ir.FindILsb(ir.BitwiseNot(GetSrc64(inst.src[0])));
+            SetDst(inst.dst[0], result);
+            return;
+        }
+        case Opcode::S_SEXT_I32_I8:
+        case Opcode::S_SEXT_I32_I16: {
+            const IR::U32 src{GetSrc(inst.src[0])};
+            const u32 width = inst.opcode == Opcode::S_SEXT_I32_I8 ? 8u : 16u;
+            SetDst(inst.dst[0], ir.BitFieldExtract(src, ir.Imm32(0), ir.Imm32(width), true));
+            return;
+        }
         case Opcode::S_BCNT1_I32_B32:
             return S_BCNT1_I32_B32(inst);
         case Opcode::S_BCNT1_I32_B64:
