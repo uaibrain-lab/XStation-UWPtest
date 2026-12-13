@@ -78,6 +78,14 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
             return S_LSHL_B64(inst);
         case Opcode::S_LSHR_B32:
             return S_LSHR_B32(inst);
+        case Opcode::S_LSHR_B64: {
+            const IR::U64 value{GetSrc64(inst.src[0])};
+            const IR::U32 shift{ir.BitwiseAnd(GetSrc(inst.src[1]), ir.Imm32(63u))};
+            const IR::U64 result{ir.ShiftRightLogical(value, shift)};
+            SetDst64(inst.dst[0], result);
+            ir.SetScc(ir.INotEqual(result, ir.Imm64(u64{0})));
+            return;
+        }
         case Opcode::S_ASHR_I32:
             return S_ASHR_I32(inst);
         case Opcode::S_ASHR_I64:
@@ -125,9 +133,14 @@ void Translator::EmitScalarAlu(const GcnInst& inst) {
         case Opcode::S_BITSET1_B64:
             return S_BITSET_B64(inst, 1);
         case Opcode::S_AND_SAVEEXEC_B64:
-            return S_SAVEEXEC_B64(NegateMode::None, false, inst);
+        case Opcode::S_OR_SAVEEXEC_B64:
+        case Opcode::S_XOR_SAVEEXEC_B64:
+        case Opcode::S_ANDN2_SAVEEXEC_B64:
         case Opcode::S_ORN2_SAVEEXEC_B64:
-            return S_SAVEEXEC_B64(NegateMode::Src1, true, inst);
+        case Opcode::S_NAND_SAVEEXEC_B64:
+        case Opcode::S_NOR_SAVEEXEC_B64:
+        case Opcode::S_XNOR_SAVEEXEC_B64:
+            return S_SAVEEXEC_B64(inst);
         case Opcode::S_ABS_I32:
             return S_ABS_I32(inst);
         default:
@@ -404,8 +417,8 @@ void Translator::S_LSHL_B32(const GcnInst& inst) {
 
 void Translator::S_LSHL_B64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
-    const IR::U64 src1{GetSrc64(inst.src[1])};
-    const IR::U64 result = ir.ShiftLeftLogical(src0, ir.BitwiseAnd(src1, ir.Imm64(u64(0x3F))));
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    const IR::U64 result = ir.ShiftLeftLogical(src0, ir.BitwiseAnd(src1, ir.Imm32(63u)));
     SetDst64(inst.dst[0], result);
     ir.SetScc(ir.INotEqual(result, ir.Imm64(u64(0))));
 }
@@ -429,8 +442,8 @@ void Translator::S_ASHR_I32(const GcnInst& inst) {
 
 void Translator::S_ASHR_I64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
-    const IR::U64 src1{GetSrc64(inst.src[1])};
-    const IR::U64 result{ir.ShiftRightArithmetic(src0, ir.BitwiseAnd(src1, ir.Imm64(u64(0x3F))))};
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    const IR::U64 result{ir.ShiftRightArithmetic(src0, ir.BitwiseAnd(src1, ir.Imm32(63u)))};
     SetDst64(inst.dst[0], result);
     ir.SetScc(ir.INotEqual(result, ir.Imm64(u64(0))));
 }
@@ -604,21 +617,27 @@ void Translator::S_BITSET_B64(const GcnInst& inst, u32 bit_value) {
     SetDst64(inst.dst[0], result);
 }
 
-void Translator::S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& inst) {
-    IR::U64 exec{ir.Ballot(ir.GetExec())};
+void Translator::S_SAVEEXEC_B64(const GcnInst& inst) {
+    const IR::U64 exec{ir.Ballot(ir.GetExec())};
     const IR::U64 src{GetSrc64(inst.src[0])};
+    // Read both operands before saving EXEC: src may alias the destination.
+    const IR::U64 result = [&]() -> IR::U64 {
+        switch (inst.opcode) {
+        case Opcode::S_AND_SAVEEXEC_B64: return ir.BitwiseAnd(src, exec);
+        case Opcode::S_OR_SAVEEXEC_B64: return ir.BitwiseOr(src, exec);
+        case Opcode::S_XOR_SAVEEXEC_B64: return ir.BitwiseXor(src, exec);
+        case Opcode::S_ANDN2_SAVEEXEC_B64: return ir.BitwiseAnd(src, ir.BitwiseNot(exec));
+        case Opcode::S_ORN2_SAVEEXEC_B64: return ir.BitwiseOr(src, ir.BitwiseNot(exec));
+        case Opcode::S_NAND_SAVEEXEC_B64: return ir.BitwiseNot(ir.BitwiseAnd(src, exec));
+        case Opcode::S_NOR_SAVEEXEC_B64: return ir.BitwiseNot(ir.BitwiseOr(src, exec));
+        case Opcode::S_XNOR_SAVEEXEC_B64: return ir.BitwiseNot(ir.BitwiseXor(src, exec));
+        default: UNREACHABLE(); return exec;
+        }
+    }();
     SetDst64(inst.dst[0], exec);
-
-    // Update EXEC.
-    if (negate == NegateMode::Src1) {
-        exec = ir.BitwiseNot(exec);
-    }
-    IR::U64 result = is_or ? ir.BitwiseOr(exec, src) : ir.BitwiseAnd(exec, src);
-    if (negate == NegateMode::Result) {
-        result = ir.BitwiseNot(result);
-    }
     const IR::U1 result_u1 = ir.InverseBallot(result);
     ir.SetExec(result_u1);
+    // Preserve the translator's existing per-lane SCC representation.
     ir.SetScc(result_u1);
 }
 

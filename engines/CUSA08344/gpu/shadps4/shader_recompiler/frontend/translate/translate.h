@@ -134,7 +134,7 @@ public:
     void S_BITSET_B32(const GcnInst& inst, u32 bit_value);
     void S_BITSET_B64(const GcnInst& inst, u32 bit_value);
     void S_GETPC_B64(const GcnInst& inst);
-    void S_SAVEEXEC_B64(NegateMode negate, bool is_or, const GcnInst& inst);
+    void S_SAVEEXEC_B64(const GcnInst& inst);
     void S_ABS_I32(const GcnInst& inst);
 
     // SOPC
