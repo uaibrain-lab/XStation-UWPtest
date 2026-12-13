@@ -419,7 +419,14 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
         }
         if (fclose(f)) r=ERR_INTERNAL;
     }
-    if (!r && created) {Param empty={0};if(write_param(dir,param?param:&empty))r=ERR_INTERNAL;}
+    // Saves created by older runtimes may have no parameter file. Create
+    // it only if absent; never replace valid metadata on a later setup.
+    if (!r) {
+        char meta_path[720];snprintf(meta_path,sizeof(meta_path),"%s/param.bin",dir);
+        struct stat meta_st;
+        int missing=stat(meta_path,&meta_st)&&errno==ENOENT;
+        if(created||missing){Param empty={0};if(write_param(dir,param?param:&empty))r=ERR_INTERNAL;}
+    }
     if (!r) {memory_size=size;memory_user=user;}
     pthread_mutex_unlock(&lock);
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
