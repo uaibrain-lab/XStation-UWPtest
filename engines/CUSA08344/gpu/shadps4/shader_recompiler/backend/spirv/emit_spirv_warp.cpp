@@ -83,9 +83,9 @@ Id EmitBallot(EmitContext& ctx, Id bit) {
 }
 
 Id EmitBallotFindLsb(EmitContext& ctx, Id mask) {
-    const Id value{ctx.OpCompositeConstruct(ctx.U32[4], ctx.OpBitcast(ctx.U32[2], mask),
-                                            ctx.u32_zero_value, ctx.u32_zero_value)};
-    return ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], SubgroupScope(ctx), value);
+    // GCN mask scans must cover both halves even on wave32 hardware.
+    // The subgroup instruction has undefined results for an empty ballot.
+    return EmitFindILsb64(ctx, mask);
 }
 
 Id EmitInverseBallot(EmitContext& ctx, Id mask) {
