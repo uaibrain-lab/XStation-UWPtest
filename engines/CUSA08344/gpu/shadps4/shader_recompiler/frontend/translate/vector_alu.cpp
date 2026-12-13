@@ -33,6 +33,14 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MUL_I32_I24(inst, true);
     case Opcode::V_MUL_U32_U24:
         return V_MUL_I32_I24(inst, false);
+    case Opcode::V_MUL_HI_I32_I24:
+    case Opcode::V_MUL_HI_U32_U24: {
+        const bool sign = inst.opcode == Opcode::V_MUL_HI_I32_I24;
+        const IR::U32 a{ir.BitFieldExtract(GetSrc(inst.src[0]), ir.Imm32(0), ir.Imm32(24), sign)};
+        const IR::U32 b{ir.BitFieldExtract(GetSrc(inst.src[1]), ir.Imm32(0), ir.Imm32(24), sign)};
+        SetDst(inst.dst[0], ir.IMulHi(a, b, sign));
+        return;
+    }
     case Opcode::V_MIN_LEGACY_F32:
         return V_MIN_F32(inst, true);
     case Opcode::V_MAX_LEGACY_F32:
@@ -105,6 +113,15 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_ADD_F16(inst);
     case Opcode::V_SUB_F16:
         return V_SUB_F16(inst);
+    case Opcode::V_SUBREV_F16:
+        SetDst16(inst.dst[0], ir.FPSub(GetSrc16<IR::F32>(inst.src[1]), GetSrc16<IR::F32>(inst.src[0])));
+        return;
+    case Opcode::V_LDEXP_F16: {
+        const auto value = GetSrc16<IR::F32>(inst.src[0]);
+        const auto exponent = GetSrc16<IR::U32, true>(inst.src[1]);
+        SetDst16(inst.dst[0], ir.FPLdexp(value, exponent));
+        return;
+    }
     case Opcode::V_MUL_F16:
         return V_MUL_F16(inst);
     case Opcode::V_MAX_F16:
@@ -188,6 +205,12 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_LOG_F32(inst);
     case Opcode::V_RCP_F32:
         return V_RCP_F32(inst);
+    case Opcode::V_RCP_F16:
+        SetDst16(inst.dst[0], ir.FPRecip(GetSrc16<IR::F32>(inst.src[0])));
+        return;
+    case Opcode::V_SQRT_F16:
+        SetDst16(inst.dst[0], ir.FPSqrt(GetSrc16<IR::F32>(inst.src[0])));
+        return;
     case Opcode::V_RCP_LEGACY_F32:
         return V_RCP_LEGACY_F32(inst);
     case Opcode::V_RCP_F64:
@@ -587,6 +610,12 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MUL_F64(inst);
     case Opcode::V_MAX_F64:
         return V_MAX_F64(inst);
+    case Opcode::V_MIN_F64: {
+        const IR::F64 a{GetSrc64<IR::F64>(inst.src[0])};
+        const IR::F64 b{GetSrc64<IR::F64>(inst.src[1])};
+        SetDst64(inst.dst[0], ir.FPMin(a, b));
+        return;
+    }
     case Opcode::V_MUL_LO_U32:
         return V_MUL_LO_U32(inst);
     case Opcode::V_MUL_HI_U32:
@@ -645,6 +674,24 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_PK_MAX_U16(inst);
     case Opcode::V_PK_MIN_U16:
         return V_PK_MIN_U16(inst);
+    case Opcode::V_PK_MAX_I16:
+    case Opcode::V_PK_MIN_I16: {
+        const auto a = GetSrcPk<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrcPk<IR::U32, true>(inst.src[1]);
+        const bool max = inst.opcode == Opcode::V_PK_MAX_I16;
+        const IR::U32 lo = max ? ir.SMax(a.first, b.first) : ir.SMin(a.first, b.first);
+        const IR::U32 hi = max ? ir.SMax(a.second, b.second) : ir.SMin(a.second, b.second);
+        SetDstPk<IR::U32, true>(inst.dst[0], {lo, hi});
+        return;
+    }
+    case Opcode::V_PK_ASHRREV_I16: {
+        const auto shifts = GetSrcPk<IR::U32>(inst.src[0]);
+        const auto values = GetSrcPk<IR::U32, true>(inst.src[1]);
+        const IR::U32 lo{ir.ShiftRightArithmetic(values.first, ir.BitwiseAnd(shifts.first, ir.Imm32(15)))};
+        const IR::U32 hi{ir.ShiftRightArithmetic(values.second, ir.BitwiseAnd(shifts.second, ir.Imm32(15)))};
+        SetDstPk<IR::U32, true>(inst.dst[0], {lo, hi});
+        return;
+    }
     case Opcode::V_PK_FMA_F16:
         return V_PK_FMA_F16(inst);
     case Opcode::V_PK_ADD_F16:
@@ -1699,20 +1746,20 @@ void Translator::V_CVT_PK_U8_F32(const GcnInst& inst) {
 
 void Translator::V_LSHL_B64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
-    const IR::U64 src1{GetSrc64(inst.src[1])};
-    SetDst64(inst.dst[0], ir.ShiftLeftLogical(src0, ir.BitwiseAnd(src1, ir.Imm64(u64(0x3F)))));
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    SetDst64(inst.dst[0], ir.ShiftLeftLogical(src0, ir.BitwiseAnd(src1, ir.Imm32(63u))));
 }
 
 void Translator::V_LSHR_B64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
-    const IR::U64 src1{GetSrc64(inst.src[1])};
-    SetDst64(inst.dst[0], ir.ShiftRightLogical(src0, ir.BitwiseAnd(src1, ir.Imm64(u64(0x3F)))));
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    SetDst64(inst.dst[0], ir.ShiftRightLogical(src0, ir.BitwiseAnd(src1, ir.Imm32(63u))));
 }
 
 void Translator::V_ASHR_I64(const GcnInst& inst) {
     const IR::U64 src0{GetSrc64(inst.src[0])};
-    const IR::U64 src1{GetSrc64(inst.src[1])};
-    SetDst64(inst.dst[0], ir.ShiftRightArithmetic(src0, ir.BitwiseAnd(src1, ir.Imm64(u64(0x3F)))));
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    SetDst64(inst.dst[0], ir.ShiftRightArithmetic(src0, ir.BitwiseAnd(src1, ir.Imm32(63u))));
 }
 
 void Translator::V_ALIGNBIT_B32(const GcnInst& inst) {
@@ -1905,8 +1952,8 @@ void Translator::V_PK_LSHLREV_B16(const GcnInst& inst) {
     const auto shift = GetSrcPk<IR::U32>(inst.src[0]);
     const auto src = GetSrcPk<IR::U32>(inst.src[1]);
 
-    const auto result_lo = ir.ShiftLeftLogical(src.first, shift.first);
-    const auto result_hi = ir.ShiftLeftLogical(src.second, shift.second);
+    const auto result_lo = ir.ShiftLeftLogical(src.first, ir.BitwiseAnd(shift.first, ir.Imm32(15)));
+    const auto result_hi = ir.ShiftLeftLogical(src.second, ir.BitwiseAnd(shift.second, ir.Imm32(15)));
 
     SetDstPk<IR::U32, false>(inst.dst[0], {result_lo, result_hi});
 }
@@ -1915,8 +1962,8 @@ void Translator::V_PK_LSHRREV_B16(const GcnInst& inst) {
     const auto shift = GetSrcPk<IR::U32>(inst.src[0]);
     const auto src = GetSrcPk<IR::U32>(inst.src[1]);
 
-    const auto result_lo = ir.ShiftRightLogical(src.first, shift.first);
-    const auto result_hi = ir.ShiftRightLogical(src.second, shift.second);
+    const auto result_lo = ir.ShiftRightLogical(src.first, ir.BitwiseAnd(shift.first, ir.Imm32(15)));
+    const auto result_hi = ir.ShiftRightLogical(src.second, ir.BitwiseAnd(shift.second, ir.Imm32(15)));
 
     SetDstPk<IR::U32, false>(inst.dst[0], {result_lo, result_hi});
 }
