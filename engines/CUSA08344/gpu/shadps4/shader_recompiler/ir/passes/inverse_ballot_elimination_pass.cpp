@@ -86,8 +86,9 @@ void InverseBallotEliminationPass(IR::Program& program) {
             } else if (value.U64() == std::numeric_limits<u64>::max()) {
                 inst->ReplaceUsesWithAndRemove(IR::Value{true});
             } else {
-                UNREACHABLE_MSG("Unexpected immediate argument for InverseBallot {:#x}",
-                                value.U64());
+                // A partially enabled EXEC mask is a legal constant.
+                // Keep the inverse ballot for the backend: it tests each
+                // invocation's bit in the mask, not whether the mask is nonzero.
             }
             continue;
         }
