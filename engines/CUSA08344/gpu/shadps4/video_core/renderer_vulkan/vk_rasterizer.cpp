@@ -4594,33 +4594,61 @@ void Rasterizer::UpdateDepthStencilState() const {
         const auto front = regs.stencil_ref_front;
         const auto back =
             regs.depth_control.backface_enable ? regs.stencil_ref_back : regs.stencil_ref_front;
-        // GCN REPLACE_OP writes DB_STENCILREFMASK.STENCILOPVAL, so a face whose stencil ops
-        // include ReplaceOp takes its Vulkan reference from op_val.
+        // GCN has separate comparison and replacement references. Vulkan
+        // has one reference, but only the masked bits matter for either
+        // operation. Merge the two requirements when they do not conflict.
         const auto& sc = regs.stencil_control;
-        const auto uses_op_val = [](AmdGpu::StencilFunc fail, AmdGpu::StencilFunc zpass,
-                                    AmdGpu::StencilFunc zfail) {
-            return fail == AmdGpu::StencilFunc::ReplaceOp ||
-                   zpass == AmdGpu::StencilFunc::ReplaceOp ||
-                   zfail == AmdGpu::StencilFunc::ReplaceOp;
+        const auto select_reference = [stencil_clear](AmdGpu::CompareFunc compare,
+                                                      const AmdGpu::StencilRefMask& ref,
+                                                      AmdGpu::StencilFunc fail,
+                                                      AmdGpu::StencilFunc pass,
+                                                      AmdGpu::StencilFunc depth_fail) -> u32 {
+            using Func = AmdGpu::StencilFunc;
+            using Compare = AmdGpu::CompareFunc;
+            const u32 write_mask = stencil_clear ? 0U : u32(ref.stencil_write_mask);
+            u32 required = (compare == Compare::Always || compare == Compare::Never)
+                               ? 0U : u32(ref.stencil_mask);
+            u32 reference = ref.stencil_test_val;
+            bool conflict = false;
+            const auto require = [&](Func op) {
+                u32 value;
+                switch (op) {
+                case Func::ReplaceTest: value = ref.stencil_test_val; break;
+                case Func::ReplaceOp: value = ref.stencil_op_val; break;
+                case Func::Ones: value = 0xffU; break;
+                default: return;
+                }
+                conflict |= ((reference ^ value) & required & write_mask) != 0;
+                reference = (reference & ~write_mask) | (value & write_mask);
+                required |= write_mask;
+            };
+            // A constant stencil comparison excludes one of its branches.
+            if (compare != Compare::Always) require(fail);
+            if (compare != Compare::Never) {
+                require(pass);
+                require(depth_fail);
+            }
+            if (!conflict) return reference;
+
+            // A single hardware reference cannot express contradictory bits.
+            // Preserve the previous fallback for these cases, not a silent
+            // claim of exact emulation. They need shader/multipass support.
+            const bool replace_op = fail == Func::ReplaceOp || pass == Func::ReplaceOp ||
+                                    depth_fail == Func::ReplaceOp;
+            LOG_WARNING(Render_Vulkan, "Conflicting stencil reference bits (compare mask {:#x}, "
+                        "write mask {:#x}, test {:#x}, op {:#x})",
+                        u32(ref.stencil_mask), write_mask, u32(ref.stencil_test_val),
+                        u32(ref.stencil_op_val));
+            return replace_op ? ref.stencil_op_val : ref.stencil_test_val;
         };
-        const bool front_op =
-            uses_op_val(sc.stencil_fail_front, sc.stencil_zpass_front, sc.stencil_zfail_front);
-        const bool back_op =
-            regs.depth_control.backface_enable
-                ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
-                : front_op;
-        const auto ref_conflict = [](AmdGpu::CompareFunc func, const AmdGpu::StencilRefMask& ref) {
-            return func != AmdGpu::CompareFunc::Always && func != AmdGpu::CompareFunc::Never &&
-                   ref.stencil_test_val != ref.stencil_op_val;
-        };
-        if ((front_op && ref_conflict(regs.depth_control.stencil_ref_func, front)) ||
-            (back_op && regs.depth_control.backface_enable &&
-             ref_conflict(regs.depth_control.stencil_bf_func, back))) {
-            LOG_WARNING(Render_Vulkan, "Stencil test requires test_val while ReplaceOp requires "
-                                       "op_val; the stencil test will use op_val");
-        }
-        dynamic_state.SetStencilReferences(front_op ? front.stencil_op_val : front.stencil_test_val,
-                                           back_op ? back.stencil_op_val : back.stencil_test_val);
+        const u32 front_reference = select_reference(
+            regs.depth_control.stencil_ref_func, front, sc.stencil_fail_front,
+            sc.stencil_zpass_front, sc.stencil_zfail_front);
+        const u32 back_reference = regs.depth_control.backface_enable
+            ? select_reference(regs.depth_control.stencil_bf_func, back, sc.stencil_fail_back,
+                               sc.stencil_zpass_back, sc.stencil_zfail_back)
+            : front_reference;
+        dynamic_state.SetStencilReferences(front_reference, back_reference);
         dynamic_state.SetStencilWriteMasks(!stencil_clear ? front.stencil_write_mask : 0U,
                                            !stencil_clear ? back.stencil_write_mask : 0U);
         dynamic_state.SetStencilCompareMasks(front.stencil_mask, back.stencil_mask);
