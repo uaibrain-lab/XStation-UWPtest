@@ -643,9 +643,12 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
 namespace {
 bool AsyncPipelines() {
     static const bool value = [] {
-        // TLOU: on unless BB_ASYNC_PIPELINES=0 (Dozen builds a pipeline in tens of ms).
+        // Detroit: asynchronous creation deliberately drops draws until
+        // their pipeline is ready. One-shot depth, stencil and forensic
+        // render-target passes cannot safely be skipped. Prefer correct
+        // rendering over first-use shader hitches; retain explicit opt-in.
         const char* env = std::getenv("BB_ASYNC_PIPELINES");
-        return !(env && env[0] == '0') && !EmulatorSettings.IsShaderCollect();
+        return env && env[0] == '1' && !EmulatorSettings.IsShaderCollect();
     }();
     return value;
 }
