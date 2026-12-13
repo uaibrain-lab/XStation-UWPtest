@@ -1,3 +1,4 @@
+#include <limits>
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -818,6 +819,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
 
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                                bool check_read_access) {
+    if (!size || size - 1 > std::numeric_limits<u64>::max() - offset) return false;
     const AddressRange range = {
         .resource = reinterpret_cast<u64>(handle),
         .range_start = offset,
@@ -862,6 +864,7 @@ u64 Runtime::GetWriter(u64 page) {
 }
 
 u64 Runtime::LatestWriter(VAddr address, u64 size) {
+    if (!size || size - 1 > std::numeric_limits<VAddr>::max() - address) return 0;
     u64 tick = dma_writer.load(std::memory_order_acquire);
     for (u64 page = address >> 12; page <= (address + size - 1) >> 12; ++page) {
         const u64 writer = GetWriter(page);
@@ -881,6 +884,7 @@ void Runtime::NoteDmaWriter() {
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
                            vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access) {
+    if (!size || size - 1 > std::numeric_limits<u64>::max() - offset) return;
     constexpr vk::AccessFlags2 GuestWrites = vk::AccessFlagBits2::eShaderWrite |
                                              vk::AccessFlagBits2::eTransferWrite |
                                              vk::AccessFlagBits2::eMemoryWrite;

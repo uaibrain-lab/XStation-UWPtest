@@ -1,3 +1,4 @@
+#include <limits>
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -717,12 +718,16 @@ static bool SplitPages() {
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
+    if (!size || size - 1 > std::numeric_limits<VAddr>::max() - device_addr) return;
     const auto flush_request = [this, device_addr, size, is_write] {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
 
-        if (is_write && SplitPages() && !arena->shared_memory && !arena->mapped_data.empty() &&
+        // The split optimization below tracks precisely one CPU page.
+        // A multi-page access must use the normal download path.
+        if (is_write && size <= 4096 - (device_addr & 4095) && SplitPages() &&
+            !arena->shared_memory && !arena->mapped_data.empty() &&
             !gpu_modified_ranges.Intersects(device_addr, size)) {
             const VAddr page = Common::AlignDown(device_addr, 4096);
             bool known = true;
@@ -839,12 +844,19 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     for (auto& copy : copies) {
         copy.dstOffset += download.offset;
     }
-    if (!FastReadback(arena, download.buffer, copies)) {
+    const bool fast = FastReadback(arena, download.buffer, copies);
+    if (!fast) {
         runtime.CopyBuffer(arena, download.buffer, copies);
         scheduler.Finish();
     }
-
-    download.buffer->Invalidate(download.offset, download.size);
+    // The mapped fast path writes the staging allocation on the CPU.
+    // Invalidating it as a device-written range can discard those writes
+    // on non-coherent memory. Only invalidate device-produced copies.
+    const bool host_copy = fast && !arena->mapped_data.empty() &&
+                           !download.buffer->mapped_data.empty();
+    if (!host_copy) {
+        download.buffer->Invalidate(download.offset, download.size);
+    }
     for (const auto& copy : copies) {
         auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
         memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
