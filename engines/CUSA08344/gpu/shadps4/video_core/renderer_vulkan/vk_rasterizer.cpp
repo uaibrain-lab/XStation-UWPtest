@@ -2627,14 +2627,31 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     // Build list of ranges covering the requested buffers
     VertexInputs<BufferRange> ranges{};
     VertexInputs<BufferRange> ranges_merged{};
+    // Prepared ranges were calculated from descriptors, not from the
+    // current guest mappings. Revalidate them before reusing their indices.
+    bool mapped_prepared = ready != nullptr;
     if (ready) {
+        for (u32 i = 0; i < ready->num_ranges; ++i) {
+            const auto& range = ready->ranges[i];
+            const u64 size = range.end - range.base;
+            if (!size || size > 0xffffffffULL ||
+                memory->ClampRangeSize(range.base, size) != size) {
+                mapped_prepared = false;
+                break;
+            }
+        }
+    }
+    if (mapped_prepared) {
         for (u32 i = 0; i < ready->num_ranges; ++i) {
             ranges_merged.emplace_back(ready->ranges[i].base, ready->ranges[i].end);
         }
     } else {
         for (const auto& buffer : guest_buffers) {
             if (buffer.base_address != 0 && buffer.GetSize() > 0) {
-                ranges.emplace_back(buffer.base_address, buffer.base_address + buffer.GetSize());
+                const u64 size = memory->ClampRangeSize(buffer.base_address, buffer.GetSize());
+                if (size) {
+                    ranges.emplace_back(buffer.base_address, buffer.base_address + size);
+                }
             }
         }
     }
@@ -2657,9 +2674,15 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
 
     // Map buffers for merged ranges
     for (auto& range : ranges_merged) {
-        const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+        const u64 size = std::min<u64>(memory->ClampRangeSize(range.base_address, range.GetSize()),
+                                       0xffffffffULL);
+        if (!size) {
+            range.buffer = nullptr;
+            continue;
+        }
+        range.end_address = range.base_address + size;
         std::tie(range.buffer, range.offset) =
-            buffer_cache.ObtainBuffer(range.base_address, size, false);
+            buffer_cache.ObtainBuffer(range.base_address, static_cast<u32>(size), false);
         // Without bounded vertex binds, Vulkan exposes the remainder of the arena.
         // Track it conservatively so later uploads cannot race an earlier draw.
         const bool bounded = instance.IsExtendedDynamicStateSupported();
@@ -2676,22 +2699,38 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     auto& host_strides = v.host_strides;
     u32 stream_with_memory = 0;
     for (const auto& buffer : guest_buffers) {
+        const VideoCore::Buffer* resolved = nullptr;
+        u64 offset = 0;
+        u64 size = 0;
         if (buffer.base_address != 0 && buffer.GetSize() > 0) {
             const auto host_buffer_info =
-                ready ? ranges_merged.begin() + ready->range_index[stream_with_memory++]
-                      : std::ranges::find_if(ranges_merged, [&](const BufferRange& range) {
-                            return buffer.base_address >= range.base_address &&
-                                   buffer.base_address < range.end_address;
-                        });
-            ASSERT(host_buffer_info != ranges_merged.cend());
-            host_buffers.emplace_back(host_buffer_info->buffer->Handle());
-            host_offsets.push_back(host_buffer_info->offset + buffer.base_address -
-                                   host_buffer_info->base_address);
-        } else {
-            host_buffers.emplace_back(VK_NULL_HANDLE);
-            host_offsets.push_back(0);
+                mapped_prepared ? ranges_merged.begin() + ready->range_index[stream_with_memory++]
+                                : std::ranges::find_if(ranges_merged, [&](const BufferRange& range) {
+                                      return buffer.base_address >= range.base_address &&
+                                             buffer.base_address < range.end_address;
+                                  });
+            if (host_buffer_info != ranges_merged.cend() && host_buffer_info->buffer &&
+                buffer.base_address >= host_buffer_info->base_address &&
+                buffer.base_address < host_buffer_info->end_address) {
+                resolved = host_buffer_info->buffer;
+                offset = host_buffer_info->offset + buffer.base_address -
+                         host_buffer_info->base_address;
+                if (offset < resolved->SizeBytes()) {
+                    size = std::min<u64>(buffer.GetSize(), host_buffer_info->end_address - buffer.base_address);
+                    size = std::min<u64>(size, resolved->SizeBytes() - offset);
+                }
+            }
         }
-        host_sizes.push_back(buffer.GetSize());
+        // No zero-length or out-of-range Vulkan vertex binding. Use the
+        // existing zero-filled buffer for absent guest streams.
+        if (!resolved || !size) {
+            resolved = buffer_cache.GetNullBuffer();
+            offset = 0;
+            size = resolved->SizeBytes();
+        }
+        host_buffers.emplace_back(resolved->Handle());
+        host_offsets.push_back(offset);
+        host_sizes.push_back(size);
         host_strides.push_back(buffer.GetStride());
     }
 
@@ -3010,12 +3049,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             const auto vsharp =
                 prepared ? prepared->buffer_sharps[buffer_index] : desc.GetSharp(stage);
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
-                memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                memory->IsValidMapping(vsharp.base_address, 864)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
             }
             // Object motion research: the vertex shader buffers of G-buffer draws.
             if (FrameCapture::Active() && gbuffer_draw && stage.sw_stage == Shader::SwStage::Vertex &&
-                vsharp.base_address != 0 && memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                vsharp.GetSize() >= 4 * sizeof(float) &&
+                memory->IsValidMapping(vsharp.base_address, 4 * sizeof(float))) {
                 const auto* f = reinterpret_cast<const float*>(vsharp.base_address);
                 char note[192];
                 std::snprintf(note, sizeof(note),
@@ -3042,7 +3082,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (list.find(fmt::format(",{:x},", stage.pgm_hash)) != std::string::npos &&
                     traced_buffers[stage.pgm_hash * 64 + binding.buffer]++ < 2) {
                     float first[4]{};
-                    if (vsharp.base_address && memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                    if (vsharp.GetSize() >= sizeof(first) &&
+                        memory->IsValidMapping(vsharp.base_address, sizeof(first))) {
                         std::memcpy(first, reinterpret_cast<const void*>(vsharp.base_address),
                                     sizeof(first));
                     }
