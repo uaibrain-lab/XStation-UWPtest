@@ -624,20 +624,89 @@ static const InputConfig *active_config(void) {
     return loaded_config ? loaded_config : &default_config;
 }
 
-/* Detroit UWP: View = touchpad click; View + RB + right stick = finger swipe.
- * Use the existing host ABI and suppress consumed controls only in gesture mode.
- * The physical Xbox pad has no motion sensor; do not claim motion input. */
-static void detroit_uwp_touch(PadData *d) {
-    if (!d->connected || !(d->buttons & BTN_TOUCHPAD)) return;
-    d->touch_count=1;
-    if (d->buttons & BTN_R1) {
-        d->touches[0]=(PadTouch){
-            .x=(uint16_t)((uint32_t)d->right_x*1919u/255u),
-            .y=(uint16_t)((uint32_t)d->right_y*942u/255u),.id=0};
-        d->buttons &= ~(BTN_TOUCHPAD|BTN_R1);
+/* Detroit UWP: tap View = touch click; hold View + RS = tilt;
+ * View + LB + RS = linear acceleration; View + RB + RS = touch swipe.
+ * Virtual IMU reports quaternion (x,y,z,w), angular velocity (rad/s)
+ * and acceleration in g. No QTE recognition or automatic input.
+ * Keep all state under the existing pad lock. */
+typedef struct {
+    uint64_t last_us,view_since,click_until;
+    int view,used;
+    float pitch,roll,q[4];
+} DetroitMotion;
+static DetroitMotion detroit_motion={.q={0,0,0,1}};
+static int detroit_motion_enabled=1;
+static void detroit_motion_reset(void) {
+    memset(&detroit_motion,0,sizeof(detroit_motion));
+    detroit_motion.q[3]=1.f;
+}
+static float detroit_axis(uint8_t v) {
+    float x=v>=128?(v-128)/127.f:((int)v-128)/128.f;
+    float a=fabsf(x);
+    return a<=0.15f?0.f:copysignf((a-0.15f)/0.85f,x);
+}
+static float detroit_approach(float x,float target,float step) {
+    float d=target-x;
+    return x+(d>step?step:d<-step?-step:d);
+}
+static void detroit_uwp_motion(PadData *d) {
+    DetroitMotion *s=&detroit_motion;
+    const uint64_t now=d->timestamp;
+    if(!d->connected){detroit_motion_reset();return;}
+    if(s->last_us && (now<s->last_us || now-s->last_us>250000))detroit_motion_reset();
+    float dt=s->last_us&&now>s->last_us?(float)(now-s->last_us)*0.000001f:0.004f;
+    if(dt>0.05f)dt=0.05f;
+    s->last_us=now;
+    const int view=(d->buttons&BTN_TOUCHPAD)!=0;
+    const int swipe=view&&(d->buttons&BTN_R1);
+    const int linear=view&&!swipe&&(d->buttons&BTN_L1);
+    const float x=detroit_axis(d->right_x),y=detroit_axis(d->right_y);
+    if(view&&!s->view){s->view_since=now;s->used=0;s->click_until=0;}
+    if(view&&(swipe||linear||x!=0.f||y!=0.f))s->used=1;
+    if(!view&&s->view&&!s->used&&now-s->view_since<=250000)s->click_until=now+80000;
+    s->view=view;
+    /* Suppress only the controls consumed by a virtual gesture. */
+    if(view){
+        d->buttons&=~BTN_TOUCHPAD;
+        if(swipe){
+            d->buttons&=~(BTN_R1|BTN_L1);
+            d->touch_count=1;
+            d->touches[0]=(PadTouch){.x=(uint16_t)((uint32_t)d->right_x*1919u/255u),
+                .y=(uint16_t)((uint32_t)d->right_y*942u/255u),.id=0};
+        }else if(linear)d->buttons&=~BTN_L1;
         d->right_x=d->right_y=128;
-    } else {
+    }else if(now<s->click_until){
+        d->buttons|=BTN_TOUCHPAD;d->touch_count=1;
         d->touches[0]=(PadTouch){.x=960,.y=471,.id=0};
+    }
+    /* Tilt follows the stick, with a bounded slew and natural recentering.
+     * X = pitch (forward/back); Y = roll (left/right).
+     * q = q_y(roll) * q_x(pitch), normalized by construction. */
+    const int tilt=view&&!swipe&&!linear&&detroit_motion_enabled;
+    const float max_angle=1.57079633f, speed=12.f;
+    s->pitch=detroit_approach(s->pitch,tilt?y*max_angle:0.f,speed*dt);
+    s->roll=detroit_approach(s->roll,tilt?-x*max_angle:0.f,speed*dt);
+    const float sp=sinf(s->pitch*0.5f),cp=cosf(s->pitch*0.5f);
+    const float sr=sinf(s->roll*0.5f),cr=cosf(s->roll*0.5f);
+    float q[4]={cr*sp,sr*cp,-sr*sp,cr*cp};
+    /* Relative orientation conj(previous) * current gives body-axis gyro. */
+    const float ax=s->q[0],ay=s->q[1],az=s->q[2],aw=s->q[3];
+    float dx=aw*q[0]-ax*q[3]-ay*q[2]+az*q[1];
+    float dy=aw*q[1]+ax*q[2]-ay*q[3]-az*q[0];
+    float dz=aw*q[2]-ax*q[1]+ay*q[0]-az*q[3];
+    float dw=aw*q[3]+ax*q[0]+ay*q[1]+az*q[2];
+    if(dw<0.f){dx=-dx;dy=-dy;dz=-dz;dw=-dw;}
+    const float v=sqrtf(dx*dx+dy*dy+dz*dz);
+    const float k=v>0.000001f?2.f*atan2f(v,dw)/(v*dt):2.f/dt;
+    memcpy(s->q,q,sizeof(q));
+    if(detroit_motion_enabled){
+        memcpy(d->orientation,q,sizeof(q));
+        d->angular_velocity[0]=dx*k;d->angular_velocity[1]=dy*k;d->angular_velocity[2]=dz*k;
+        /* Rotate a world +Z gravity vector into the controller frame. */
+        d->acceleration[0]=2.f*(q[0]*q[2]-q[3]*q[1]);
+        d->acceleration[1]=2.f*(q[1]*q[2]+q[3]*q[0]);
+        d->acceleration[2]=1.f-2.f*(q[0]*q[0]+q[1]*q[1]);
+        if(linear){d->acceleration[0]+=2.5f*x;d->acceleration[2]-=2.5f*y;}
     }
 }
 
@@ -654,7 +723,8 @@ static void sample_host(PadData *d) {
         d->right_x=uwp.right_x; d->right_y=uwp.right_y;
         d->l2=uwp.l2; d->r2=uwp.r2;
         d->connected=uwp.connected;
-        detroit_uwp_touch(d);
+        if (bbgpu_overlay_captures_input()) { detroit_motion_reset(); return; }
+        detroit_uwp_motion(d);
         return;
     }
     SDL_Gamepad *g=current_gamepad();
@@ -995,6 +1065,7 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
     if (index) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     int already=opened; opened=1;
+    if (!already) { detroit_motion_reset(); detroit_motion_enabled=1; latest_report_valid=0; }
     if (!keyboard_watch_installed)
         keyboard_watch_installed=SDL_AddEventWatch(keyboard_event_watch,NULL);
     pthread_mutex_unlock(&lock);
@@ -1010,7 +1081,9 @@ static ABI int32_t pad_get_handle(int32_t user, int32_t type, int32_t index) {
 }
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    opened=0; return 0;
+    pthread_mutex_lock(&lock);
+    opened=0; detroit_motion_reset(); latest_report_valid=0;
+    pthread_mutex_unlock(&lock); return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
@@ -1061,6 +1134,18 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
 }
 static ABI int32_t pad_ok_handle(int32_t handle) { return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE; }
 static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag; return pad_ok_handle(handle); }
+static ABI int32_t pad_reset_orientation(int32_t handle) {
+    pthread_mutex_lock(&lock);
+    int32_t r=pad_ok_handle(handle);
+    if(!r){detroit_motion_reset();latest_report_valid=0;}
+    pthread_mutex_unlock(&lock);return r;
+}
+static ABI int32_t pad_motion_state(int32_t handle,uint8_t flag) {
+    pthread_mutex_lock(&lock);
+    int32_t r=pad_ok_handle(handle);
+    if(!r){detroit_motion_enabled=flag!=0;detroit_motion_reset();latest_report_valid=0;}
+    pthread_mutex_unlock(&lock);return r;
+}
 static ABI int32_t pad_set_lightbar(int32_t handle,const uint8_t *color) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!color) return ERR_INVALID_ARG;
@@ -1081,10 +1166,10 @@ static const RuntimeExport exports[]={
     {"scePadInit",pad_init}, {"scePadOpen",pad_open}, {"scePadClose",pad_close}, {"scePadGetHandle",pad_get_handle},
     {"scePadReadState",pad_read_state}, {"scePadRead",pad_read},
     {"scePadGetControllerInformation",pad_info}, {"scePadSetVibration",pad_vibration},
-    {"scePadResetOrientation",pad_ok_handle},
+    {"scePadResetOrientation",pad_reset_orientation},
     {"scePadSetLightBar",pad_set_lightbar}, {"scePadResetLightBar",pad_reset_lightbar},
     {"scePadSetAngularVelocityDeadbandState",pad_ok_handle_flag}, {"scePadSetTiltCorrectionState",pad_ok_handle_flag},
-    {"scePadSetMotionSensorState",pad_ok_handle_flag},
+    {"scePadSetMotionSensorState",pad_motion_state},
 };
 uintptr_t runtime_pad_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
 void runtime_pad_report(void) { printf("Runtime: pad reads=%zu, gamepad=%s\n",reads,gamepad ? SDL_GetGamepadName(gamepad) : "none"); }
