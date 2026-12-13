@@ -29,6 +29,13 @@ enum class ConditionOp : u32 {
     LE,
     TRU,
     U,
+    O,
+    NGE,
+    NLG,
+    NGT,
+    NLE,
+    NEQ,
+    NLT,
 };
 
 enum class AtomicOp : u32 {
