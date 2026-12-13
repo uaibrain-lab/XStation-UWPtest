@@ -1,8 +1,8 @@
 /* Detroit: Become Human (CUSA08344) imports the God of War / Spider-Man runtime did not serve (2026-11-08).
  * Devices this machine does not have answer as a PS4 without them does (behaviour and codes after
  * shadPS4's libraries: hmd, move, camera, vr_tracker, companion, game_live_streaming, error_dialog):
- * no PS VR headset, no Move, no camera, not streaming, no companion app. libSceAudio3d is a paced
- * sink: ports, objects and queue levels behave, the frames go nowhere yet (no sound from Audio3d).
+ * no PS VR headset, no Move, no camera, not streaming, no companion app. libSceAudio3d uses a
+ * PCM stereo fallback: queues, bed and object samples are mixed and sent to SDL3.
  * Every function says once in the log that it was called, so later failures can be traced. */
 #define _GNU_SOURCE
 #include "runtime.h"
@@ -11,6 +11,8 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <math.h>
+#include <SDL3/SDL.h>
 #define SAID(name) do { static int said_; if (!__atomic_exchange_n(&said_,1,__ATOMIC_RELAXED)) { \
     printf("Detroit runtime: %s\n",name); fflush(stdout); } } while (0)
 #define SAY(name,fmt,...) do { static int said_; if (!__atomic_exchange_n(&said_,1,__ATOMIC_RELAXED)) { \
@@ -109,109 +111,243 @@ static ABI int32_t streaming_ok(void) { return 0; }
 static ABI int32_t streaming_status2(uint8_t *status) { if (status) { memset(status,0,72); *(int32_t *)status=1; } return 0; }
 static ABI int32_t streaming_count(void *param, uint32_t *count) { (void)param; if (count) *count=0; return 0; }
 
-/* ---- libSceAudio3d: a paced sink. A port keeps "queue_depth" frames of "granularity" samples at
- * 48 kHz; PortAdvance queues a frame, frames drain in real time, a blocking PortPush waits until
- * at most one frame is queued (one frame playing), as an output does. ---- */
+/* ---- libSceAudio3d: bounded PCM stereo fallback for Detroit.
+ * API layouts, PCM formats and attribute IDs follow shadPS4 Audio3d
+ * (GPL-2.0-or-later; https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/audio3d/audio3d.h).
+ * Preserve the original paced queue contract; render one mixed quantum on Advance.
+ * This is stereo downmix, not HRTF/spatial virtualization. ---- */
 #define A3D_INVALID_PORT ((int32_t)0x80EA0002)
 #define A3D_INVALID_PARAMETER ((int32_t)0x80EA0004)
 #define A3D_NOT_READY ((int32_t)0x80EA0007)
 #define A3D_OUT_OF_RESOURCES ((int32_t)0x80EA0006)
 typedef struct { uint64_t size_this; uint32_t granularity, rate, max_objects, queue_depth, buffer_mode, pad, num_beds; } A3dOpen;
-typedef struct { int open; uint32_t granularity, depth, max_objects, objects, next_object, queued; uint64_t period_ns, drained_at; pthread_mutex_t lock; } A3dPort;
+typedef struct { uint32_t format, pad; const void *buffer; uint32_t samples, pad2; } A3dPcm;
+typedef struct { uint32_t id, pad; const void *value; uint64_t size; } A3dAttribute;
+_Static_assert(sizeof(A3dPcm)==24 && sizeof(A3dAttribute)==24,"Audio3d guest ABI");
+typedef struct A3dFrame { struct A3dFrame *next; float pcm[]; } A3dFrame;
+typedef struct { A3dFrame *head,*tail; uint32_t count; } A3dQueue;
+typedef struct { uint32_t id; int retired; float gain; A3dQueue pcm; } A3dObject;
+typedef struct {
+    int open, silent;
+    uint32_t granularity,depth,max_objects,next_object,queued;
+    uint64_t period_ns,drained_at;
+    pthread_mutex_t lock;
+    A3dObject *objects;
+    A3dQueue bed;
+    float *mix;
+    SDL_AudioStream *stream;
+} A3dPort;
 static int a3d_initialized;
+static pthread_mutex_t a3d_table=PTHREAD_MUTEX_INITIALIZER;
 static A3dPort a3d_ports[4]={{.lock=PTHREAD_MUTEX_INITIALIZER},{.lock=PTHREAD_MUTEX_INITIALIZER},{.lock=PTHREAD_MUTEX_INITIALIZER},{.lock=PTHREAD_MUTEX_INITIALIZER}};
-static A3dPort *a3d_port(uint32_t id) { return id<4 && a3d_ports[id].open ? &a3d_ports[id] : NULL; }
-static void a3d_drain(A3dPort *p) { /* lock held */
+/* Returns with port lock held. Close/terminate take table then port locks. */
+static A3dPort *a3d_lock_port(uint32_t id) {
+    if (id>=4) return NULL;
+    A3dPort *p=&a3d_ports[id];
+    pthread_mutex_lock(&p->lock);
+    if (!p->open) { pthread_mutex_unlock(&p->lock); return NULL; }
+    return p;
+}
+static void a3d_queue_clear(A3dQueue *q) {
+    while(q->head){A3dFrame *f=q->head;q->head=f->next;free(f);}
+    q->tail=NULL;q->count=0;
+}
+static float a3d_sample(const void *data,uint32_t format,size_t index) {
+    if(format==0){int16_t v;memcpy(&v,(const char*)data+index*2,2);return v/32768.f;}
+    float v;memcpy(&v,(const char*)data+index*4,4);return isfinite(v)?v:0.f;
+}
+static int32_t a3d_enqueue(A3dPort *p,A3dQueue *q,uint32_t channels,uint32_t format,const void *data,uint32_t samples) {
+    if(!data||!samples||format>1||(channels!=1&&channels!=2&&channels!=6&&channels!=8))return A3D_INVALID_PARAMETER;
+    if(q->count>=p->depth)return A3D_NOT_READY;
+    A3dFrame *f=calloc(1,sizeof(*f)+(size_t)p->granularity*2*sizeof(float));
+    if(!f)return A3D_OUT_OF_RESOURCES;
+    uint32_t n=samples<p->granularity?samples:p->granularity;
+    const float k=0.70710678f;
+    for(uint32_t i=0;i<n;i++){
+        size_t base=(size_t)i*channels;
+        float l=a3d_sample(data,format,base),rr=channels==1?l:a3d_sample(data,format,base+1);
+        if(channels>=6){
+            float c=k*a3d_sample(data,format,base+2);
+            l+=c+k*a3d_sample(data,format,base+4);
+            rr+=c+k*a3d_sample(data,format,base+5);
+            if(channels==8){l+=k*a3d_sample(data,format,base+6);rr+=k*a3d_sample(data,format,base+7);}
+        }
+        f->pcm[2*i]=l;f->pcm[2*i+1]=rr;
+    }
+    if(q->tail)q->tail->next=f;else q->head=f;
+    q->tail=f;++q->count;return 0;
+}
+static void a3d_mix_one(A3dPort *p,A3dQueue *q,float gain) {
+    A3dFrame *f=q->head;if(!f)return;
+    q->head=f->next;if(!q->head)q->tail=NULL;--q->count;
+    for(size_t i=0;i<(size_t)p->granularity*2;++i)p->mix[i]+=f->pcm[i]*gain;
+    free(f);
+}
+static void a3d_drain(A3dPort *p) {
     uint64_t n=now_ns();
-    if (!p->queued) { p->drained_at=n; return; }
+    if(!p->queued){p->drained_at=n;return;}
     uint64_t done=(n-p->drained_at)/p->period_ns;
-    if (done>=p->queued) { p->queued=0; p->drained_at=n; }
-    else { p->queued-=(uint32_t)done; p->drained_at+=done*p->period_ns; }
+    if(done>=p->queued){p->queued=0;p->drained_at=n;}
+    else{p->queued-=(uint32_t)done;p->drained_at+=done*p->period_ns;}
+}
+static void a3d_release(A3dPort *p) {
+    if(p->stream)SDL_DestroyAudioStream(p->stream);
+    p->stream=NULL;
+    a3d_queue_clear(&p->bed);
+    if(p->objects)for(uint32_t i=0;i<p->max_objects;++i)a3d_queue_clear(&p->objects[i].pcm);
+    free(p->objects);free(p->mix);p->objects=NULL;p->mix=NULL;p->open=0;p->queued=0;
 }
 static ABI int32_t a3d_initialize(int64_t reserved) {
-    SAID("sceAudio3dInitialize (paced sink, no Audio3d sound yet)");
-    if (reserved) return A3D_INVALID_PARAMETER;
-    if (a3d_initialized) return A3D_NOT_READY;
-    a3d_initialized=1; return 0;
+    if(reserved)return A3D_INVALID_PARAMETER;
+    pthread_mutex_lock(&a3d_table);
+    int32_t r=a3d_initialized?A3D_NOT_READY:0;
+    a3d_initialized=1;pthread_mutex_unlock(&a3d_table);
+    SAID("sceAudio3dInitialize (PCM stereo renderer)");return r;
 }
-static ABI int32_t a3d_terminate(void) { if (!a3d_initialized) return A3D_NOT_READY; for (int i=0;i<4;++i) a3d_ports[i].open=0; a3d_initialized=0; return 0; }
-static ABI int32_t a3d_port_open(int32_t user, const A3dOpen *param, uint32_t *port) {
-    if (port) *port=0xFFFFFFFFu;
-    if (user!=0xFF || !param || !port) return A3D_INVALID_PARAMETER;
-    if (!a3d_initialized) return A3D_NOT_READY;
-    for (uint32_t i=0;i<4;++i) if (!a3d_ports[i].open) {
-        A3dPort *p=&a3d_ports[i];
-        pthread_mutex_lock(&p->lock);
-        p->granularity=param->granularity ? param->granularity : 256;
-        p->depth=param->queue_depth ? param->queue_depth : 2;
-        p->max_objects=param->max_objects ? param->max_objects : 512;
-        p->objects=0; p->next_object=0; p->queued=0;
-        p->period_ns=(uint64_t)p->granularity*1000000000u/48000u; p->drained_at=now_ns(); p->open=1;
-        pthread_mutex_unlock(&p->lock);
-        printf("Detroit runtime: sceAudio3dPortOpen port %u granularity %u queue %u objects %u mode %u beds %u\n",i,p->granularity,
-               p->depth,p->max_objects,param->buffer_mode,param->num_beds); fflush(stdout);
-        *port=i; return 0;
+static ABI int32_t a3d_terminate(void) {
+    pthread_mutex_lock(&a3d_table);
+    if(!a3d_initialized){pthread_mutex_unlock(&a3d_table);return A3D_NOT_READY;}
+    for(int i=0;i<4;++i){A3dPort *p=&a3d_ports[i];pthread_mutex_lock(&p->lock);a3d_release(p);pthread_mutex_unlock(&p->lock);}
+    a3d_initialized=0;pthread_mutex_unlock(&a3d_table);return 0;
+}
+static ABI int32_t a3d_port_open(int32_t user,const A3dOpen *param,uint32_t *port) {
+    if(port)*port=UINT32_MAX;
+    if(user!=0xff||!param||!port||param->size_this<16||param->rate!=0)return A3D_INVALID_PARAMETER;
+    uint32_t gran=param->granularity?param->granularity:256;
+    uint32_t depth=param->size_this>=24&&param->queue_depth?param->queue_depth:2;
+    uint32_t max=param->size_this>=24&&param->max_objects?param->max_objects:512;
+    if(gran>2048||depth>16||max>512||(uint64_t)gran*depth*max*8>64u*1024u*1024u)return A3D_INVALID_PARAMETER;
+    pthread_mutex_lock(&a3d_table);
+    if(!a3d_initialized){pthread_mutex_unlock(&a3d_table);return A3D_NOT_READY;}
+    int32_t result=A3D_OUT_OF_RESOURCES;
+    for(uint32_t i=0;i<4;++i){
+        A3dPort *p=&a3d_ports[i];pthread_mutex_lock(&p->lock);
+        if(p->open){pthread_mutex_unlock(&p->lock);continue;}
+        p->granularity=gran;p->depth=depth;p->max_objects=max;p->next_object=0;p->queued=0;
+        p->period_ns=(uint64_t)gran*1000000000u/48000u;p->drained_at=now_ns();
+        p->objects=calloc(max,sizeof(*p->objects));p->mix=calloc((size_t)gran*2,sizeof(float));
+        const char *mode=getenv("BB_AUDIO");p->silent=mode&&!strcmp(mode,"none");
+        if(p->objects&&p->mix&&!p->silent&&SDL_InitSubSystem(SDL_INIT_AUDIO)){
+            SDL_AudioSpec spec={SDL_AUDIO_F32,2,48000};
+            p->stream=SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
+            if(p->stream&&!SDL_ResumeAudioStreamDevice(p->stream)){SDL_DestroyAudioStream(p->stream);p->stream=NULL;}
+        }
+        if(p->objects&&p->mix&&(p->stream||p->silent)){
+            p->open=1;*port=i;result=0;
+            printf("Detroit Audio3d: port %u, %u frames, depth %u, objects %u, %s\n",i,gran,depth,max,p->silent?"explicit headless mode":"SDL stereo");fflush(stdout);
+        }else{fprintf(stderr,"Detroit Audio3d: playback open failed: %s\n",SDL_GetError());a3d_release(p);}
+        pthread_mutex_unlock(&p->lock);break;
     }
-    return A3D_OUT_OF_RESOURCES;
+    pthread_mutex_unlock(&a3d_table);return result;
 }
-static ABI int32_t a3d_port_close(uint32_t id) { A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT; p->open=0; return 0; }
-static ABI int32_t a3d_object_reserve(uint32_t id, uint32_t *object) {
-    if (!object) return A3D_INVALID_PARAMETER;
-    *object=0xFFFFFFFFu;
-    A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    pthread_mutex_lock(&p->lock);
-    int32_t r=0;
-    if (p->objects>=p->max_objects) r=A3D_OUT_OF_RESOURCES;
-    else { ++p->objects; *object=++p->next_object; }
-    pthread_mutex_unlock(&p->lock);
-    return r;
+static ABI int32_t a3d_port_close(uint32_t id) {
+    pthread_mutex_lock(&a3d_table);A3dPort *p=a3d_lock_port(id);
+    if(p){a3d_release(p);pthread_mutex_unlock(&p->lock);}
+    pthread_mutex_unlock(&a3d_table);return p?0:A3D_INVALID_PORT;
 }
-static ABI int32_t a3d_object_unreserve(uint32_t id, uint32_t object) {
-    (void)object; A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    pthread_mutex_lock(&p->lock); if (p->objects) --p->objects; pthread_mutex_unlock(&p->lock); return 0;
+static A3dObject *a3d_object(A3dPort *p,uint32_t id) {
+    if(!id)return NULL;
+    for(uint32_t i=0;i<p->max_objects;++i)if(p->objects[i].id==id&&!p->objects[i].retired)return &p->objects[i];
+    return NULL;
 }
-static ABI int32_t a3d_port_ok(uint32_t id) { return a3d_port(id) ? 0 : A3D_INVALID_PORT; }
-static ABI int32_t a3d_bed_write(uint32_t id, uint32_t channels, uint32_t format, const void *buffer, uint32_t samples) {
-    (void)channels; (void)format; (void)samples;
-    if (!a3d_port(id)) return A3D_INVALID_PORT;
-    return buffer ? 0 : A3D_INVALID_PARAMETER;
+static ABI int32_t a3d_object_reserve(uint32_t id,uint32_t *object) {
+    if(!object)return A3D_INVALID_PARAMETER;
+    *object=UINT32_MAX;A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    int32_t r=A3D_OUT_OF_RESOURCES;
+    for(uint32_t i=0;i<p->max_objects;++i)if(!p->objects[i].id){
+        uint32_t key=++p->next_object;if(!key||key==UINT32_MAX)break;
+        p->objects[i].id=key;p->objects[i].gain=0.f;*object=key;r=0;break;
+    }
+    pthread_mutex_unlock(&p->lock);return r;
+}
+static ABI int32_t a3d_object_unreserve(uint32_t id,uint32_t object) {
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    A3dObject *o=a3d_object(p,object);
+    if(o){if(o->pcm.count)o->retired=1;else memset(o,0,sizeof(*o));}
+    pthread_mutex_unlock(&p->lock);return 0;
+}
+static int32_t a3d_apply_attribute(A3dPort *p,A3dObject *o,uint32_t attr,const void *value,uint64_t size) {
+    if(attr==7){a3d_queue_clear(&o->pcm);o->gain=0.f;return 0;}
+    if(attr==1){
+        if(!value||size<sizeof(A3dPcm))return A3D_INVALID_PARAMETER;
+        A3dPcm pcm;memcpy(&pcm,value,sizeof(pcm));
+        return a3d_enqueue(p,&o->pcm,1,pcm.format,pcm.buffer,pcm.samples);
+    }
+    if(attr==5){
+        if(!value||size<sizeof(float))return A3D_INVALID_PARAMETER;
+        float gain;memcpy(&gain,value,sizeof(gain));
+        o->gain=isfinite(gain)?gain:0.f;return 0;
+    }
+    /* Position/spread/routing are intentionally not spatialized by stereo fallback. */
+    return 0;
+}
+static ABI int32_t a3d_object_set_attribute(uint32_t id,uint32_t object,uint32_t attr,const void *value,uint64_t size) {
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    A3dObject *o=a3d_object(p,object);int32_t r=o?a3d_apply_attribute(p,o,attr,value,size):0;
+    pthread_mutex_unlock(&p->lock);return r;
+}
+static ABI int32_t a3d_object_set_attributes(uint32_t id,uint32_t object,uint64_t count,const A3dAttribute *attrs) {
+    if(!attrs||!count||count>256)return A3D_INVALID_PARAMETER;
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    A3dObject *o=a3d_object(p,object);int32_t r=0;
+    if(o){
+        for(uint64_t i=0;i<count;++i)if(attrs[i].id==7){a3d_apply_attribute(p,o,7,NULL,0);break;}
+        for(uint64_t i=0;i<count&&!r;++i)if(attrs[i].id!=7)r=a3d_apply_attribute(p,o,attrs[i].id,attrs[i].value,attrs[i].size);
+    }
+    pthread_mutex_unlock(&p->lock);return r;
+}
+static ABI int32_t a3d_port_ok(uint32_t id) {
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    pthread_mutex_unlock(&p->lock);return 0;
+}
+static ABI int32_t a3d_bed_write(uint32_t id,uint32_t channels,uint32_t format,const void *buffer,uint32_t samples) {
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    int32_t r=a3d_enqueue(p,&p->bed,channels,format,buffer,samples);pthread_mutex_unlock(&p->lock);return r;
 }
 static ABI int32_t a3d_port_advance(uint32_t id) {
-    A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    pthread_mutex_lock(&p->lock); a3d_drain(p);
-    int32_t r=0;
-    if (p->queued>=p->depth) r=A3D_NOT_READY; else ++p->queued;
-    pthread_mutex_unlock(&p->lock);
-    return r;
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    a3d_drain(p);int32_t r=0;
+    const int bytes=(int)(p->granularity*2*sizeof(float));
+    if(p->queued>=p->depth)r=A3D_NOT_READY;
+    else if(p->stream){
+        int q=SDL_GetAudioStreamQueued(p->stream);
+        if(q<0)r=A3D_OUT_OF_RESOURCES;
+        else if(q>bytes*(int)(p->depth+2))r=A3D_NOT_READY;
+    }
+    if(!r){
+        memset(p->mix,0,(size_t)bytes);a3d_mix_one(p,&p->bed,1.f);
+        for(uint32_t i=0;i<p->max_objects;++i){
+            A3dObject *o=&p->objects[i];if(!o->id)continue;
+            a3d_mix_one(p,&o->pcm,o->gain);
+            if(o->retired&&!o->pcm.count)memset(o,0,sizeof(*o));
+        }
+        for(uint32_t i=0;i<p->granularity*2;++i){
+            float v=p->mix[i];p->mix[i]=!isfinite(v)?0.f:v>1.f?1.f:v<-1.f?-1.f:v;
+        }
+        if(p->stream&&!SDL_PutAudioStreamData(p->stream,p->mix,bytes)){
+            fprintf(stderr,"Detroit Audio3d: PCM submit failed: %s\n",SDL_GetError());r=A3D_OUT_OF_RESOURCES;
+        }else ++p->queued;
+    }
+    pthread_mutex_unlock(&p->lock);return r;
 }
-static ABI int32_t a3d_port_push(uint32_t id, uint32_t blocking) {
-    A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    for (;;) {
-        pthread_mutex_lock(&p->lock); a3d_drain(p);
-        uint32_t q=p->queued; uint64_t next=p->drained_at+p->period_ns;
+static int32_t a3d_wait(uint32_t id,uint32_t target) {
+    for(;;){
+        A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+        a3d_drain(p);uint32_t q=p->queued;uint64_t next=p->drained_at+p->period_ns;
         pthread_mutex_unlock(&p->lock);
-        if (!blocking || q<=1) return 0;
+        if(q<=target)return 0;
         sleep_until_ns(next);
     }
 }
-static ABI int32_t a3d_port_flush(uint32_t id) {
-    A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    for (;;) {
-        pthread_mutex_lock(&p->lock); a3d_drain(p);
-        uint32_t q=p->queued; uint64_t next=p->drained_at+p->period_ns;
-        pthread_mutex_unlock(&p->lock);
-        if (!q) return 0;
-        sleep_until_ns(next);
-    }
+static ABI int32_t a3d_port_push(uint32_t id,uint32_t blocking) {
+    return a3d_wait(id,blocking?1:UINT32_MAX);
 }
-static ABI int32_t a3d_queue_level(uint32_t id, uint32_t *level, uint32_t *available) {
-    A3dPort *p=a3d_port(id); if (!p) return A3D_INVALID_PORT;
-    if (!level && !available) return A3D_INVALID_PARAMETER;
-    pthread_mutex_lock(&p->lock); a3d_drain(p);
-    if (level) *level=p->queued;
-    if (available) *available=p->queued<p->depth ? p->depth-p->queued : 0;
-    pthread_mutex_unlock(&p->lock);
-    return 0;
+static ABI int32_t a3d_port_flush(uint32_t id){return a3d_wait(id,0);}
+static ABI int32_t a3d_queue_level(uint32_t id,uint32_t *level,uint32_t *available) {
+    if(!level&&!available)return A3D_INVALID_PARAMETER;
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    a3d_drain(p);if(level)*level=p->queued;if(available)*available=p->queued<p->depth?p->depth-p->queued:0;
+    pthread_mutex_unlock(&p->lock);return 0;
 }
 
 /* ---- libSceAudioOut mastering, system/user services, save data, IME, sockets ---- */
@@ -286,7 +422,7 @@ static const RuntimeExport exports[]={
     {"sceAudio3dInitialize",a3d_initialize}, {"sceAudio3dTerminate",a3d_terminate},
     {"sceAudio3dPortOpen",a3d_port_open}, {"sceAudio3dPortClose",a3d_port_close},
     {"sceAudio3dObjectReserve",a3d_object_reserve}, {"sceAudio3dObjectUnreserve",a3d_object_unreserve},
-    {"sceAudio3dObjectSetAttributes",a3d_port_ok}, {"sceAudio3dPortSetAttribute",a3d_port_ok},
+    {"sceAudio3dObjectSetAttributes",a3d_object_set_attributes}, {"sceAudio3dPortSetAttribute",a3d_port_ok},
     {"sceAudio3dBedWrite",a3d_bed_write}, {"sceAudio3dPortAdvance",a3d_port_advance},
     {"sceAudio3dPortPush",a3d_port_push}, {"sceAudio3dPortFlush",a3d_port_flush},
     {"sceAudio3dPortGetQueueLevel",a3d_queue_level},
