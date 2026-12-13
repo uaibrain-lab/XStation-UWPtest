@@ -69,7 +69,12 @@ Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
 }
 
 Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane) {
-    return ctx.u32_zero_value;
+    // Normally lowered by LowerWriteLanePass (including emulated wave64).
+    // Preserve all non-target lanes even if a constant instruction reaches
+    // this backend directly.
+    const Id lane_id = EmitLaneId(ctx);
+    const Id selected = ctx.OpIEqual(ctx.U1[1], lane_id, ctx.ConstU32(lane));
+    return ctx.OpSelect(ctx.U32[1], selected, write_value, value);
 }
 
 Id EmitBallot(EmitContext& ctx, Id bit) {

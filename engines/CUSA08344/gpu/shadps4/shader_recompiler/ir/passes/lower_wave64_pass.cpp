@@ -324,15 +324,8 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
 // wave's where compute waves are emulated on 32-lane subgroups, else the subgroup's.
 void LowerWriteLanePass(IR::Program& program, const RuntimeInfo& runtime_info,
                         const Profile& profile) {
-    // BB_WRITELANE=1 (off by default until tested on a scene that reads the lanes back: in the
-    // tile lighting the written register turned out unused).
-    static const bool enabled = [] {
-        const char* env = std::getenv("BB_WRITELANE");
-        return env && env[0] == '1';
-    }();
-    if (!enabled) {
-        return;
-    }
+    // Always lower WriteLane, including dynamic lane indices. Leaving it
+    // disabled used to send the instruction to a zero-returning backend stub.
     bool wave64_index = false;
     if (program.info.hw_stage == HwStage::Compute && profile.subgroup_size != 64) {
         const auto [size_x, size_y, size_z] = runtime_info.hw.cs.workgroup_size;
