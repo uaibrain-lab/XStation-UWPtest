@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include "common/assert.h"
 #include "common/bit_field.h"
@@ -1209,22 +1210,29 @@ struct PM4CmdMemSemaphore {
         return sem_sel == Select::SignalSemaphore;
     }
 
-    [[nodiscard]] bool Signaled() const {
-        return *Address<u64*>() > 0;
-    }
-
-    void Decrement() const {
-        *Address<u64*>() -= 1;
+    // Semaphore addresses are 8-byte aligned by the packet encoding.
+    // Claim a token in one atomic operation; two queues must not consume
+    // the same token or wrap a zero semaphore to UINT64_MAX.
+    [[nodiscard]] bool TryAcquire() const {
+        std::atomic_ref<u64> counter{*Address<u64*>()};
+        u64 value = counter.load(std::memory_order_acquire);
+        while (value != 0) {
+            if (counter.compare_exchange_weak(value, value - 1,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void Signal() const {
-        auto* ptr = Address<u64*>();
+        std::atomic_ref<u64> counter{*Address<u64*>()};
         switch (signal_type) {
         case SignalType::Increment:
-            *ptr += 1;
+            counter.fetch_add(1, std::memory_order_acq_rel);
             break;
         case SignalType::Write:
-            *ptr = 1;
+            counter.store(1, std::memory_order_release);
             break;
         default:
             UNREACHABLE_MSG("Unknown signal type {}", static_cast<u32>(signal_type.Value()));

@@ -569,10 +569,18 @@ bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
         if (rasterizer->DrawPipeReached(it->position)) {
             break; // written already: memory holds it (or a later write)
         }
-        if (address >= it->address && address + sizeof(u32) <= it->address + it->num_bytes) {
-            u64 data = it->data;
-            value = static_cast<u32>(data >> ((address - it->address) * 8));
+        // A newer partial write can invalidate a previously predicted
+        // 32-bit label. Do not use an older full-width fence in that case.
+        if (address >= it->address) {
+            const u64 offset = address - it->address;
+            if (offset >= it->num_bytes) continue;
+            if (it->num_bytes - offset < sizeof(u32) || offset > sizeof(u64) - sizeof(u32))
+                return false;
+            value = static_cast<u32>(it->data >> (offset * 8));
             return true;
+        }
+        if (it->address - address < sizeof(u32) && it->num_bytes != 0) {
+            return false;
         }
     }
     return false;
@@ -1458,10 +1466,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (mem_semaphore->IsSignaling()) {
                     mem_semaphore->Signal();
                 } else {
-                    while (!mem_semaphore->Signaled()) {
+                    while (!mem_semaphore->TryAcquire()) {
+                        if (rasterizer && !rasterizer->DrawPipeIdle()) {
+                            rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                        }
                         YIELD_GFX();
                     }
-                    mem_semaphore->Decrement();
                 }
                 break;
             }
@@ -2174,10 +2184,12 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
             } else {
-                while (!mem_semaphore->Signaled()) {
+                while (!mem_semaphore->TryAcquire()) {
+                    if (rasterizer && !rasterizer->DrawPipeIdle()) {
+                        rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
+                    }
                     YIELD_ASC(vqid);
                 }
-                mem_semaphore->Decrement();
             }
             break;
         }
