@@ -665,10 +665,19 @@ void Scheduler::SubmitOnRecorder(vk::CommandBuffer cmdbuf, SubmitInfo& info, vk:
         TraceSubmit(info);
         submit_result = queue.submit(submit_info, info.fence);
     }
-    if (submit_result == vk::Result::eErrorDeviceLost) {
-        instance.ReportDeviceLost("submit");
+    // Every unsuccessful submit leaves its timeline signal unscheduled. Do
+    // not recycle a command buffer or wait forever on that missing signal.
+    if (submit_result != vk::Result::eSuccess) {
+        std::fprintf(stderr, "Detroit GPU submit failed: %s (waits=%u, signals=%u)\n",
+                     vk::to_string(submit_result).c_str(), unsigned(info.num_wait_semas),
+                     unsigned(info.num_signal_semas));
+        std::fflush(stderr);
+        BbSubmitRingDump(0, info.num_signal_semas ? info.signal_ticks[0] : 0);
+        if (submit_result == vk::Result::eErrorDeviceLost) {
+            instance.ReportDeviceLost("submit");
+        }
+        Check(submit_result);
     }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
     work_semaphore.Refresh();
     if (BbStats::recorder_stats) {
         BbStats::recorder_submit_ns.fetch_add(ns_since(stage_start), std::memory_order_relaxed);
@@ -892,10 +901,19 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     ImGui::Core::TextureManager::Submit();
     TraceSubmit(info);
     auto submit_result = execution_queue.submit(submit_info, info.fence);
-    if (submit_result == vk::Result::eErrorDeviceLost) {
-        instance.ReportDeviceLost("submit");
+    // Every unsuccessful submit leaves its timeline signal unscheduled. Do
+    // not recycle a command buffer or wait forever on that missing signal.
+    if (submit_result != vk::Result::eSuccess) {
+        std::fprintf(stderr, "Detroit GPU submit failed: %s (waits=%u, signals=%u)\n",
+                     vk::to_string(submit_result).c_str(), unsigned(info.num_wait_semas),
+                     unsigned(info.num_signal_semas));
+        std::fflush(stderr);
+        BbSubmitRingDump(0, info.num_signal_semas ? info.signal_ticks[0] : 0);
+        if (submit_result == vk::Result::eErrorDeviceLost) {
+            instance.ReportDeviceLost("submit");
+        }
+        Check(submit_result);
     }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();
