@@ -695,6 +695,9 @@ PipelineCache::~PipelineCache() {
     }
 }
 
+// A driver cache is optional; bound startup allocation on constrained UWP devices.
+static constexpr size_t MaxDriverCacheBytes = 64ull << 20;
+
 void PipelineCache::CreateDriverCache() {
     std::vector<u8> data;
     auto& storage = Storage::DataBase::Instance();
@@ -705,10 +708,15 @@ void PipelineCache::CreateDriverCache() {
         driver_cache_file = storage.DriverCachePath();
         std::ifstream file{driver_cache_file, std::ios::binary | std::ios::ate};
         if (file) {
-            data.resize(static_cast<size_t>(file.tellg()));
-            file.seekg(0);
-            if (!file.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) {
-                data.clear();
+            const auto end = file.tellg();
+            if (end > 0 && static_cast<std::uint64_t>(end) <= MaxDriverCacheBytes) {
+                data.resize(static_cast<size_t>(end));
+                file.seekg(0);
+                if (!file.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()))) {
+                    data.clear();
+                }
+            } else {
+                LOG_WARNING(Render_Vulkan, "Ignoring invalid or oversized driver cache");
             }
         }
     }
@@ -726,7 +734,8 @@ void PipelineCache::CreateDriverCache() {
         std::memcpy(&header, data.data(), sizeof(header));
     }
     const bool usable =
-        data.size() > sizeof(header) && header.version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        data.size() > sizeof(header) && header.size >= sizeof(header) &&
+        header.size <= data.size() && header.version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
         header.vendor_id == props.vendorID && header.device_id == props.deviceID &&
         std::memcmp(header.uuid.data(), props.pipelineCacheUUID.data(), VK_UUID_SIZE) == 0;
     if (!usable && !data.empty()) {
@@ -781,14 +790,22 @@ void PipelineCache::SaveDriverCache() {
         driver_cache_changes += changes;
         return;
     }
+    if (data.size() > MaxDriverCacheBytes) {
+        LOG_WARNING(Render_Vulkan, "Driver cache exceeds persistence budget, keeping previous file");
+        return;
+    }
     // Written beside and then renamed: a game ended while writing keeps the previous file.
     auto temp = driver_cache_file;
     temp += ".new";
     {
         std::ofstream file{temp, std::ios::binary | std::ios::trunc};
         file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+        file.close();
         if (!file) {
             LOG_WARNING(Render_Vulkan, "Could not write {}", temp.string());
+            driver_cache_changes += changes;
+            std::error_code ec;
+            std::filesystem::remove(temp, ec);
             return;
         }
     }
@@ -797,6 +814,7 @@ void PipelineCache::SaveDriverCache() {
     if (error) {
         LOG_WARNING(Render_Vulkan, "Could not save the driver pipeline cache: {}", error.message());
         std::filesystem::remove(temp, error);
+        driver_cache_changes += changes;
         return;
     }
     LOG_INFO(Render_Vulkan, "Driver pipeline cache saved ({} KiB)", data.size() >> 10);
