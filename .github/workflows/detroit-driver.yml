@@ -23,7 +23,7 @@ jobs:
       - name: Install cross-compilation toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 ninja-build pkg-config python3-venv curl xz-utils bison flex
+          sudo apt-get install -y --no-install-recommends build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 ninja-build pkg-config python3-venv python3-mako python3-packaging python3-yaml glslang-tools curl xz-utils bison flex
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
           python3 -m venv "$RUNNER_TEMP/mesa-tools"
@@ -33,6 +33,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
+          export PATH="$RUNNER_TEMP/mesa-tools/bin:$PATH"
+          python3 -c "import mako, packaging, yaml"
           MESON="$RUNNER_TEMP/mesa-tools/bin/meson" bash build/build-mesa.sh CUSA08344 3 2>&1 | tee out/detroit-driver-build.log
           test -s out/mesa/CUSA08344/vulkan_dzn.dll
           sha256sum out/mesa/CUSA08344/vulkan_dzn.dll > out/detroit-driver-sha256.txt
