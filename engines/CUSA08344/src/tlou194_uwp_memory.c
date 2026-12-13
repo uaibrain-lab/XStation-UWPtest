@@ -7057,6 +7057,8 @@ static pthread_cond_t pagein_wake=PTHREAD_COND_INITIALIZER, pagein_done=PTHREAD_
 
 static PageInRequest *pagein_queue;
 
+static int pagein_stop; /* only set on failed startup, under pagein_mutex */
+
 static DWORD WINAPI pagein_thread(void *unused) {
 
     (void)unused;
@@ -7065,7 +7067,9 @@ static DWORD WINAPI pagein_thread(void *unused) {
 
         pthread_mutex_lock(&pagein_mutex);
 
-        while (!pagein_queue) pthread_cond_wait(&pagein_wake,&pagein_mutex);
+        while (!pagein_queue && !pagein_stop) pthread_cond_wait(&pagein_wake,&pagein_mutex);
+
+        if (!pagein_queue && pagein_stop) { pthread_mutex_unlock(&pagein_mutex); return 0; }
 
         PageInRequest *request=pagein_queue;
 
@@ -7873,7 +7877,14 @@ static uint64_t pager_app_usage(void) {
 
     APP_MEMORY_INFORMATION app={0};
 
-    return GetProcessInformation(GetCurrentProcess(),ProcessAppMemoryInfo,&app,sizeof(app)) ? app.TotalCommitUsage : 0;
+    if (GetProcessInformation(GetCurrentProcess(),ProcessAppMemoryInfo,&app,sizeof(app))) return app.TotalCommitUsage;
+
+    static volatile LONG said;
+    if (InterlockedCompareExchange(&said,1,0)==0) {
+        fprintf(stderr,"Pager: app memory query failed (%lu); skipping pressure decisions without a sample\n",GetLastError());
+        fflush(stderr);
+    }
+    return 0;
 
 }
 
@@ -7893,29 +7904,40 @@ static uint64_t pager_app_usage(void) {
 
 static volatile LONG64 backpressure_waits, backpressure_ms;
 
+static uint64_t backpressure_margin;
+
+/* Parse MiB safely before converting to bytes. Reject signs, garbage and overflow. */
+static uint64_t pager_env_mib(const char *s,uint64_t fallback) {
+    if (!s || !*s) return fallback;
+    uint64_t n=0;
+    for (;*s;++s) {
+        if (*s<'0' || *s>'9') return fallback;
+        unsigned digit=(unsigned)(*s-'0');
+        if (n>((UINT64_MAX>>20)-digit)/10) return fallback;
+        n=n*10+digit;
+    }
+    return n<<20;
+}
+
+static int pager_over_budget(uint64_t usage,uint64_t incoming,uint64_t threshold) {
+    return usage && (usage>threshold || incoming>threshold-usage);
+}
+
 void runtime_memory_io_backpressure(uint64_t size) {
 
-    static int margin_mb=-1;
+    if (!backpressure_margin || !pager_active || !pager_limit || size<(UINT64_C(64)<<10)) return;
 
-    if (margin_mb<0) {
-
-        const char *off=getenv("BB_IO_BACKPRESSURE"), *mb=getenv("BB_IO_BACKPRESSURE_MB");
-
-        margin_mb=(off && off[0]=='0') ? 0 : (mb && atoi(mb)>0 ? atoi(mb) : 600);
-
-    }
-
-    if (!margin_mb || !pager_active || !pager_limit || size<((uint64_t)64<<10)) return;
-
-    const uint64_t threshold=pager_limit-((uint64_t)margin_mb<<20);
-
-    if (pager_app_usage()+size<=threshold) return;
+    const uint64_t threshold=pager_limit-backpressure_margin;
+    uint64_t usage=pager_app_usage();
+    if (!pager_over_budget(usage,size,threshold)) return;
 
     runtime_memory_make_room(size);
-
     const ULONGLONG began=GetTickCount64();
-
-    while (pager_app_usage()+size>threshold && GetTickCount64()-began<2000) Sleep(10);
+    while (GetTickCount64()-began<2000) {
+        usage=pager_app_usage();
+        if (!pager_over_budget(usage,size,threshold)) break;
+        Sleep(10);
+    }
 
     const LONG64 waits=_InterlockedIncrement64(&backpressure_waits);
 
@@ -7935,9 +7957,7 @@ void runtime_memory_io_backpressure(uint64_t size) {
 
 }
 
-static DWORD WINAPI pager_thread(void *unused) {
-
-    (void)unused;
+static DWORD WINAPI pager_thread(void *buffer) {
 
     typedef struct { uintptr_t chunk; ULONGLONG at; } Swept;
 
@@ -7947,7 +7967,7 @@ static DWORD WINAPI pager_thread(void *unused) {
 
     size_t head=0, tail=0;
 
-    unsigned char *copy=VirtualAlloc(NULL,PRIVATE_CHUNK,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    unsigned char *copy=buffer; /* allocated before either pager worker starts */
 
     uintptr_t hand=0;
 
@@ -7960,6 +7980,7 @@ static DWORD WINAPI pager_thread(void *unused) {
         const ULONGLONG now=GetTickCount64();
 
         uint64_t usage=pager_app_usage();
+        if (!usage) continue; /* no valid pressure measurement */
 
         /* BB_PAGER_TRACE=1: a line every 2 s, flushed (the last state before a hang or a kill) */
 
@@ -8164,6 +8185,7 @@ static DWORD WINAPI pager_thread(void *unused) {
         /* 2. above the high mark: sweep a few more chunks while fewer are queued than needed */
 
         usage=pager_app_usage();
+        if (!usage) continue;
 
         const uint64_t queued=(head+QUEUE-tail)%QUEUE;
 
@@ -8265,25 +8287,42 @@ static void pager_start(void) {
 
     const char *env=getenv("BB_PAGER"), *limit=getenv("BB_APP_LIMIT_MB"), *high=getenv("BB_PAGER_HIGH_MB");
 
-    pager_limit=limit ? strtoull(limit,NULL,10)<<20 : 0;
+    pager_limit=pager_env_mib(limit,0);
 
-    if ((env && env[0]=='0') || !pager_limit || !private_cpu) {
+    if ((env && env[0]=='0') || pager_limit<(UINT64_C(64)<<20) || !private_cpu) {
 
-        printf("Pager: off (%s)\n",env && env[0]=='0' ? "BB_PAGER=0" : !pager_limit ? "no app memory limit" : "no private chunks");
+        printf("Pager: off (%s)\n",env && env[0]=='0' ? "BB_PAGER=0" : pager_limit<(UINT64_C(64)<<20) ? "no valid app memory limit" : "no private chunks");
 
         return;
 
     }
 
-    pager_high=high ? strtoull(high,NULL,10)<<20 : pager_limit-((uint64_t)PAGER_HIGH_BELOW_LIMIT_MB<<20);
+    /* Keep the existing 1100/256 MiB policy on normal Xbox budgets, while
+     * allowing small-budget tests without unsigned subtraction underflow. */
+    const uint64_t reserve=(uint64_t)PAGER_HIGH_BELOW_LIMIT_MB<<20;
+    const uint64_t default_high=pager_limit>reserve+(UINT64_C(256)<<20)
+        ? pager_limit-reserve : pager_limit-pager_limit/4;
+    const uint64_t min_headroom=pager_limit/8;
+    const uint64_t max_high=pager_limit-min_headroom;
+    pager_high=pager_env_mib(high,default_high);
+    if (pager_high<(UINT64_C(16)<<20) || pager_high>max_high) pager_high=default_high;
+    const uint64_t gap=pager_high/4<(UINT64_C(256)<<20)?pager_high/4:(UINT64_C(256)<<20);
+    pager_low=pager_high-gap;
+    const char *off=getenv("BB_IO_BACKPRESSURE");
+    backpressure_margin=(off&&off[0]=='0')?0:pager_env_mib(getenv("BB_IO_BACKPRESSURE_MB"),UINT64_C(600)<<20);
+    if (backpressure_margin>pager_limit/2) backpressure_margin=pager_limit/2;
 
-    pager_low=pager_high-(UINT64_C(256)<<20);
-
-    if (!AddVectoredExceptionHandler(1,pager_fault)) { printf("Pager: off (no fault handler)\n"); return; }
-
-    /* make-room's copy buffer exists before memory is tight (allocating it then could fail) */
-
+    /* Neither worker may start without both scratch buffers and a fault handler. */
     room_copy=VirtualAlloc(NULL,PRIVATE_CHUNK,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    unsigned char *sweep_copy=VirtualAlloc(NULL,PRIVATE_CHUNK,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    void *handler=NULL;
+    if (room_copy && sweep_copy) handler=AddVectoredExceptionHandler(1,pager_fault);
+    if (!handler) {
+        fprintf(stderr,"Pager: off (scratch allocation or fault handler failed)\n");
+        if(room_copy)VirtualFree(room_copy,0,MEM_RELEASE);
+        if(sweep_copy)VirtualFree(sweep_copy,0,MEM_RELEASE);
+        room_copy=NULL;return;
+    }
 
     /* BB_TEST_BALLOON_MB=N (test only): N MiB committed and touched at start, so the game meets
 
@@ -8303,13 +8342,30 @@ static void pager_start(void) {
 
     }
 
-    pager_active=1;
-
-    HANDLE t1=CreateThread(NULL,0,pager_thread,NULL,0,NULL), t2=CreateThread(NULL,0,pagein_thread,NULL,0,NULL);
-
-    if (t1) CloseHandle(t1);
-
-    if (t2) CloseHandle(t2);
+    /* A missing page-in worker previously meant an infinite wait on a
+     * guest fault. Start it first; no eviction is possible until both exist. */
+    pagein_stop=0;
+    HANDLE t2=CreateThread(NULL,0,pagein_thread,NULL,0,NULL);
+    HANDLE t1=NULL;
+    if (t2) {
+        pager_active=1;
+        t1=CreateThread(NULL,0,pager_thread,sweep_copy,0,NULL);
+    }
+    if (!t1) {
+        const DWORD error=GetLastError();
+        pager_active=0;
+        if(t2){
+            pthread_mutex_lock(&pagein_mutex);pagein_stop=1;
+            pthread_cond_signal(&pagein_wake);pthread_mutex_unlock(&pagein_mutex);
+            WaitForSingleObject(t2,INFINITE);CloseHandle(t2);
+        }
+        RemoveVectoredExceptionHandler(handler);
+        VirtualFree(room_copy,0,MEM_RELEASE);room_copy=NULL;
+        VirtualFree(sweep_copy,0,MEM_RELEASE);
+        fprintf(stderr,"Pager: off (worker startup failed, error %lu)\n",error);
+        return;
+    }
+    CloseHandle(t1);CloseHandle(t2);
 
     printf("Pager: on above %llu MiB of app memory (down to %llu MiB), chunks untouched for %d s go to a file; app memory now %llu MiB\n",
 
