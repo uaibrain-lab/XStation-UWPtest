@@ -15,7 +15,9 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <ftw.h>
 #endif
 /* The pager (tlou194_uwp_memory.c) leaves a buffer alone while the system reads or writes it. */
@@ -122,10 +124,46 @@ static int valid_name(const char *name, size_t max) {
     for (size_t i=0;i<n;++i) if (name[i]=='/' || name[i]=='\\' || (name[i]=='.' && (i==0 || name[i-1]=='.'))) return 0;
     return 1;
 }
-static void write_param(const char *meta, const Param *p) {
-    char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
-    FILE *f=fopen(path,"wb");
-    if (f) { Param copy=*p; copy.mtime=time(NULL); fwrite(&copy,sizeof(copy),1,f); fclose(f); }
+/* Called under the savedata lock. Do not destroy the old metadata until
+ * the replacement has been written and flushed successfully. */
+static int save_flush(FILE *f) {
+    return fflush(f)==0 && fsync(fileno(f))==0 ? 0 : -1;
+}
+static int save_seek(FILE *f,int64_t offset,int whence) {
+#ifdef _WIN32
+    return _fseeki64(f,offset,whence);
+#else
+    if ((int64_t)(off_t)offset!=offset) return -1;
+    return fseeko(f,(off_t)offset,whence);
+#endif
+}
+static int64_t save_tell(FILE *f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return ftello(f);
+#endif
+}
+static int write_param(const char *meta, const Param *p) {
+    char path[768],temp[784];
+    int n=snprintf(path,sizeof(path),"%s/param.bin",meta);
+    if(n<0||(size_t)n>=sizeof(path))return -1;
+    n=snprintf(temp,sizeof(temp),"%s.tmp",path);
+    if(n<0||(size_t)n>=sizeof(temp))return -1;
+    FILE *f=fopen(temp,"wb");
+    if(!f)return -1;
+    Param copy=*p;copy.mtime=time(NULL);
+    int failed=fwrite(&copy,sizeof(copy),1,f)!=1||save_flush(f);
+    if(fclose(f))failed=1;
+    if(!failed){
+#ifdef _WIN32
+        if(!MoveFileExA(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))failed=1;
+#else
+        if(rename(temp,path))failed=1;
+#endif
+    }
+    if(failed){remove(temp);return -1;}
+    return 0;
 }
 static int read_param(const char *meta, Param *p) {
     char path[700]; snprintf(path,sizeof(path),"%s/param.bin",meta);
@@ -183,8 +221,12 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
         if (!slots[i].used && slot<0) slot=i;
     }
     if (slot<0) { pthread_mutex_unlock(&lock); return ERR_MOUNT_FULL; }
-    if (!exists && (make_dirs(host) || make_dirs(meta))) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
-    if (!exists) { Param empty={0}; write_param(meta,&empty); }
+    if (!exists) {
+        Param empty={0};
+        if (make_dirs(meta) || write_param(meta,&empty) || make_dirs(host)) {
+            pthread_mutex_unlock(&lock); return ERR_INTERNAL;
+        }
+    }
     slots[slot].used=1;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
@@ -244,9 +286,9 @@ static ABI int32_t save_set_param(const MountPoint *point, uint32_t type, const 
     case 4: if (size<4) goto bad; memcpy(&p.user_param,buffer,4); break;
     default: goto bad;
     }
-    write_param(slots[slot].meta,&p);
+    int32_t r=write_param(slots[slot].meta,&p) ? ERR_INTERNAL : 0;
     pthread_mutex_unlock(&lock);
-    return 0;
+    return r;
 bad:
     pthread_mutex_unlock(&lock);
     return ERR_PARAMETER;
@@ -329,24 +371,28 @@ static ABI int32_t save_search(const SearchCond *cond, SearchResult *result) {
 /* SaveDataMemory: one fixed-size blob per user/title. */
 static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!size) return ERR_PARAMETER;
+    if (user<0 || !size || size>INT64_MAX || (uint64_t)(off_t)size!=size) return ERR_PARAMETER;
     char base[600], dir[640];
     root(user,NULL,base,sizeof(base));
     snprintf(dir,sizeof(dir),"%s.memory",base);
     if (make_dirs(dir)) return ERR_INTERNAL;
     pthread_mutex_lock(&lock);
+    /* A failed setup must not leave the previous title/user blob active.
+     * Never truncate an existing save just because opening it for update fails. */
+    memory_size=0;
     snprintf(memory_path,sizeof(memory_path),"%s/memory.dat",dir);
     FILE *f=fopen(memory_path,"r+b");
-    if (!f) f=fopen(memory_path,"w+b");
+    if (!f && errno==ENOENT) f=fopen(memory_path,"w+b");
     int32_t r=ERR_INTERNAL;
     if (f) {
-        fseek(f,0,SEEK_END);
-        if ((uint64_t)ftell(f)<size && ftruncate(fileno(f),(off_t)size)) goto done;
-        memory_size=size; r=0;
-    done:
-        fclose(f);
+        if (!save_seek(f,0,SEEK_END)) {
+            int64_t end=save_tell(f);
+            if (end>=0 && ((uint64_t)end>=size || !ftruncate(fileno(f),(off_t)size)) && !save_flush(f)) r=0;
+        }
+        if (fclose(f)) r=ERR_INTERNAL;
     }
-    if (!r && param) write_param(dir,param);
+    if (!r && param && write_param(dir,param)) r=ERR_INTERNAL;
+    if (!r) memory_size=size;
     pthread_mutex_unlock(&lock);
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
@@ -361,17 +407,25 @@ static int32_t memory_io(void *buffer, uint64_t size, int64_t offset, int write)
     const double timing_start=runtime_file_timing() ? runtime_file_clock_ms() : 0;
     pthread_mutex_lock(&lock);
     if (!memory_size) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
-    if ((uint64_t)offset+size>memory_size) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
-    FILE *f=fopen(memory_path,"r+b");
+    if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset || size>SIZE_MAX) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
+    if (!size) { pthread_mutex_unlock(&lock); return 0; }
+    FILE *f=fopen(memory_path,write?"r+b":"rb");
     int32_t r=ERR_INTERNAL;
+    if (!f) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     /* The C runtime hands large transfers to the system with the guest buffer: in memory,
      * and left alone by the pager, while it does (as runtime_file.c). */
     runtime_memory_pager_pin(buffer,size,1);
-    for (uint64_t at=0; at<size; at+=4096) { volatile unsigned char *b=(volatile unsigned char *)buffer+at; *b=*b; }
-    if (f && !fseek(f,offset,SEEK_SET) &&
-        (write ? fwrite(buffer,1,size,f) : fread(buffer,1,size,f))==size) r=0;
+    /* For guest-to-disk writes the source can be read-only. Touch it
+     * without writing back; for disk-to-guest reads keep destination pages writable. */
+    for (uint64_t at=0; at<size; at+=4096) {
+        volatile unsigned char *b=(volatile unsigned char *)buffer+at;
+        if (write) { (void)*b; } else { *b=*b; }
+    }
+    if (!save_seek(f,offset,SEEK_SET) &&
+        (write ? fwrite(buffer,1,(size_t)size,f) : fread(buffer,1,(size_t)size,f))==size &&
+        (!write || !save_flush(f))) r=0;
     runtime_memory_pager_pin(buffer,size,-1);
-    if (f) fclose(f);
+    if (fclose(f)) r=ERR_INTERNAL;
     if (!r && write) ++memory_writes;
     pthread_mutex_unlock(&lock);
     if (timing_start) runtime_file_note_time(write ? "savemem_set" : "savemem_get","/savedata memory",size,r,timing_start);
@@ -413,7 +467,7 @@ static ABI int32_t memory_set2(const MemorySet2 *s) {
     }
     return 0;
 }
-static ABI int32_t memory_sync(const void *sync) { (void)sync; return 0; } /* every write is in the file already */
+static ABI int32_t memory_sync(const void *sync) { (void)sync; return 0; } /* successful writes have already been flushed */
 static ABI int32_t event_result(const void *param, void *event) { (void)param; (void)event; return ERR_NOT_FOUND; }
 
 /* Spider-Man port (2026-11-04): no backups are kept: nothing to check or restore. */
