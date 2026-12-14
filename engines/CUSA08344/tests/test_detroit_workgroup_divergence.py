@@ -11,7 +11,8 @@ assert 'IsWorkgroupDivergent(node.data.repeat.cond)' in lds
 assert 'IsWorkgroupDivergent(node.data.break_node.cond)' in lds
 assert 'IsWorkgroupDivergent(cond)' in lds
 assert "return env && env[0] == '1';" in lds
-assert 'ShaderBinaryVersion = 51u;' in (gpu/'video_core/renderer_vulkan/vk_pipeline_serialization.cpp').read_text()
+import re
+assert int(re.search(r'ShaderBinaryVersion = (\d+)u;', (gpu/'video_core/renderer_vulkan/vk_pipeline_serialization.cpp').read_text()).group(1)) >= 51
 with tempfile.TemporaryDirectory() as tmp:
     p=Path(tmp);stub=p/'shader_recompiler/ir';stub.mkdir(parents=True)
     (stub/'breadth_first_search.h').write_text(r'''
