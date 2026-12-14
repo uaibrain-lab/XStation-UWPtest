@@ -162,7 +162,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 const IR::Value v = stack.back();
                 stack.pop_back();
                 const IR::Inst* inst = v.TryInst();
-                if (!inst || !seen.insert(inst).second || seen.size() > 64) {
+                if (!inst || !seen.insert(inst).second) {
                     continue;
                 }
                 switch (inst->GetOpcode()) {

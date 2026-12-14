@@ -68,3 +68,74 @@ int main(){
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17',str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print('PASS: dynamic wave64 ReadLane selection, both halves, partial waves, masking and barriers')
+
+def test_mask_provenance(source):
+    start = source.index('        const auto classify = [&](const IR::Value& root')
+    end = source.index('        u32 lowered_count', start) if '        u32 lowered_count' in source else len(source)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        c, exe = p / 'mask.cpp', p / 'mask'
+        c.write_text(r'''
+#include <cassert>
+#include <cstddef>
+#include <deque>
+#include <set>
+#include <vector>
+namespace IR {
+enum class Opcode {Ballot, GetAttributeU32, BitwiseAnd64, BitwiseOr64,
+    BitwiseXor64, BitwiseNot64, SelectU64, PackUint2x32, UnpackUint2x32,
+    CompositeConstructU32x2, CompositeExtractU32x2, Phi, Other};
+struct Inst;
+struct Value {
+    const Inst* ptr{};
+    const Inst* TryInst() const { return ptr; }
+};
+struct Inst {
+    Opcode op;
+    std::vector<Value> args;
+    Opcode GetOpcode() const { return op; }
+    size_t NumArgs() const { return args.size(); }
+    Value Arg(size_t i) const { return args.at(i); }
+};
+}
+int main() {
+    using O = IR::Opcode;
+    const IR::Inst wide{O::Ballot, {}}, narrow{O::Ballot, {}};
+    const std::set<const IR::Inst*> lowered_ballots{&wide};
+''' + source[start:end] + r'''
+    auto check = [&](const IR::Inst* root, bool want_wide, bool want_narrow) {
+        bool wide_seen = false, narrow_seen = false;
+        classify({root}, wide_seen, narrow_seen);
+        assert(wide_seen == want_wide && narrow_seen == want_narrow);
+    };
+    check(&wide, true, false);
+    check(&narrow, false, true);
+    const IR::Inst mixed{O::BitwiseOr64, {{&wide}, {&narrow}}};
+    check(&mixed, true, true);
+    std::deque<IR::Inst> chain;
+    const IR::Inst* deep = &narrow;
+    for (int i=0; i<80; ++i) {
+        chain.push_back({O::BitwiseNot64, {{deep}}});
+        deep = &chain.back();
+    }
+    const IR::Inst deep_mixed{O::BitwiseOr64, {{deep}, {&wide}}};
+    check(&deep_mixed, true, true);
+    check(deep, false, true);
+    const IR::Inst* deep_wide = &wide;
+    for (int i=0; i<80; ++i) {
+        chain.push_back({O::BitwiseNot64, {{deep_wide}}});
+        deep_wide = &chain.back();
+    }
+    check(deep_wide, true, false);
+    IR::Inst cyclic{O::Phi, {}};
+    cyclic.args = {{&cyclic}, {&wide}, {deep}};
+    check(&cyclic, true, true);
+    const IR::Inst neutral{O::Other, {}};
+    check(&neutral, false, false);
+}
+''')
+        subprocess.run([os.environ.get('CXX','c++'), '-std=c++20', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    print('PASS: native/wide/mixed mask provenance, deep graphs and cyclic Phi')
+
+test_mask_provenance(s)
