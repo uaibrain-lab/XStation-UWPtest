@@ -66,10 +66,12 @@
 #include "runtime_text_input.h"
 #include "dependency_names.h"
 #include "cxx_imports.h"
-#include "dashboard.h"
 #include "usb_files.h"
+#ifndef XSTATION_DETROIT_STANDALONE
+#include "dashboard.h"
 #include "tlou_assets.h"
 #include "game_prepare.h"
+#endif
 #include <map>
 #include <ctime>
 #include <vector>
@@ -1436,12 +1438,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         }
         // 2026-11-14: Uncharted's runtime mip-skip only on untrimmed dictionaries (both at once would be blurrier); a
         // bb-env.txt BB_TEXTURE_MIP_SKIP line still wins.
+#ifndef XSTATION_DETROIT_STANDALONE
         if(engineId==L"CUSA02343"){
             const bool trimmed=UnchartedTrimmed(gameFolder);
             _putenv_s("BB_TEXTURE_MIP_SKIP",trimmed?"0":"1");
             SetEnvironmentVariableW(L"BB_TEXTURE_MIP_SKIP",trimmed?L"0":L"1");
             Log(std::string("uncharted_textures=")+(trimmed?"trimmed; mip_skip=0":"original; mip_skip=1"));
         }
+#endif
         // First run of this game: the engine's tested settings (never over the user's own).
         const std::wstring defaults=installed+L"\\"+enginePath+L"\\defaults";
         COPYFILE2_EXTENDED_PARAMETERS keepExisting{sizeof(keepExisting)};

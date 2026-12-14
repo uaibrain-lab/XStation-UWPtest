@@ -2,7 +2,6 @@
 # Assemble only Detroit from existing matching runtime/Dozen builds.
 param(
     [Parameter(Mandatory = $true)][string]$MsysRoot,
-    [Parameter(Mandatory = $true)][string]$PkgKeysDirectory,
     [switch]$BuildComponents,
     [string]$WslDistribution = 'Ubuntu',
     [string]$MesonPath = 'meson',
@@ -25,6 +24,6 @@ if ($engines.Count -ne 1 -or $engines[0].Name -ne 'CUSA08344') { throw 'Unexpect
 foreach ($dll in @('tlou-uwp-runtime.dll','vulkan_dzn.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $engines[0].FullName $dll) -PathType Leaf)) { throw "Missing staged $dll" }
 }
-& (Join-Path $PSScriptRoot 'build-launcher.ps1') -PkgKeysDirectory $PkgKeysDirectory -RuntimeStage $stage -BuildDirectory (Join-Path $root 'out\detroit-uwp') -DetroitStandalone
+& (Join-Path $PSScriptRoot 'build-launcher.ps1') -RuntimeStage $stage -BuildDirectory (Join-Path $root 'out\detroit-uwp') -DetroitStandalone
 Write-Output "Detroit stage: $stage"
 Write-Output "Detroit package output: $root\out\detroit-uwp\AppPackages (inspect and sign for local installation)"

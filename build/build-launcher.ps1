@@ -9,14 +9,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $BuildDirectory) { $BuildDirectory = Join-Path $root 'out\build' }
-if ($DetroitStandalone -and -not $PkgKeysDirectory) { throw 'Supply an existing local host header directory; standalone does not generate it.' }
-if (-not $PkgKeysDirectory) {
-    $PkgKeysDirectory = Join-Path $root 'out\local-inputs'
-    & (Join-Path $PSScriptRoot 'prepare-pkg-header.ps1') -OutputDirectory $PkgKeysDirectory
-}
-$keys = (Resolve-Path -LiteralPath $PkgKeysDirectory).Path
-if (-not (Test-Path -LiteralPath (Join-Path $keys 'pkg_keys.h') -PathType Leaf)) {
-    throw 'PkgKeysDirectory must contain your locally supplied pkg_keys.h.'
+$keys = ''
+if (-not $DetroitStandalone) {
+    if (-not $PkgKeysDirectory) {
+        $PkgKeysDirectory = Join-Path $root 'out\local-inputs'
+        & (Join-Path $PSScriptRoot 'prepare-pkg-header.ps1') -OutputDirectory $PkgKeysDirectory
+    }
+    $keys = (Resolve-Path -LiteralPath $PkgKeysDirectory).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $keys 'pkg_keys.h') -PathType Leaf)) {
+        throw 'PkgKeysDirectory must contain your locally supplied pkg_keys.h.'
+    }
 }
 if (-not $CMakePath) {
     $command = Get-Command cmake -ErrorAction SilentlyContinue

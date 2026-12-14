@@ -6,6 +6,9 @@ on:
     paths:
       - 'engines/CUSA08344/**'
       - 'build/build-runtimes.ps1'
+      - 'build/build-detroit.ps1'
+      - 'build/build-launcher.ps1'
+      - 'source/**'
       - '.github/workflows/detroit-runtime.yml'
 permissions:
   contents: read
@@ -22,6 +25,8 @@ jobs:
           persist-credentials: false
       - name: Audio3d PCM queue regression
         run: python3 engines/CUSA08344/tests/test_audio3d.py
+      - name: Standalone host source isolation
+        run: python3 engines/CUSA08344/tests/test_standalone_host.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
