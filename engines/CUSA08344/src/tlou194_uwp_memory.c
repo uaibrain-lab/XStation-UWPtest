@@ -7373,7 +7373,10 @@ static void pager_pin(uintptr_t a, uint64_t size, int delta) {
 
         if (delta==0) { e->pinned=PG_PIN_FOREVER; if (e->state) { if (e->state==PG_EVICTED) { if (!pager_page_in(chunk,e)) { pager_give(); pager_page_in_elsewhere(chunk); pager_take(); } } else pager_restore(chunk,e); } }
 
-        else if (delta>0 && e->pinned<PG_PIN_FOREVER-1) ++e->pinned;
+        else if (delta>0) {
+            if (e->pinned<PG_PIN_FOREVER-1) ++e->pinned;
+            if (e->state==PG_SWEPT || e->state==PG_EVICTING) pager_restore(chunk,e);
+        }
 
         else if (delta<0 && e->pinned) --e->pinned;
 
@@ -7574,6 +7577,10 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy) {
     if (!e || e->state!=PG_SWEPT || i>=region_count || regions[i].start!=chunk ||
         !(regions[i].mapped==2 || (e->group4 && pager_group4(i)))) { pager_give(); read_unlock(); return; }
 
+    /* A pin may have arrived after the sweep was queued. Restore protections
+     * rather than leaving a pinned chunk inaccessible or discarding it. */
+    if (e->pinned) { pager_restore(chunk,e); pager_give(); read_unlock(); return; }
+
     for (int p=0;p<16;) { /* one call per run of committed pages (it was one per page) */
 
         int q=p+1;
@@ -7626,10 +7633,12 @@ static void pager_evict(uintptr_t chunk, unsigned char *copy) {
 
     int left=0;
 
-    if (written && e->state==PG_EVICTING && i<region_count && regions[i].start==chunk &&
+    if (e->state==PG_EVICTING && i<region_count && regions[i].start==chunk &&
         (regions[i].mapped==2 || (e->group4 && pager_group4(i)))) {
 
-        int same=1;
+        /* A pin acquired while disk I/O ran also vetoes release. Failed writes
+         * must restore the original protections, not strand PG_EVICTING. */
+        int same=written && !e->pinned;
 
         for (int p=0;p<16 && same;++p) if (e->prot[p]) same=!memcmp(copy+p*4096,(void*)(chunk+(uintptr_t)p*4096),4096);
 
