@@ -73,6 +73,8 @@ struct SamplerSpecialization {
     u8 force_unnormalized : 1;
     u8 force_degamma : 1;
     u8 integer_fetch_point_clamp : 1;
+    u8 integer_fetch_clamp_x{};
+    u8 integer_fetch_clamp_y{};
 
     bool operator==(const SamplerSpecialization&) const = default;
 };
@@ -173,10 +175,18 @@ struct StageSpecialization {
                          spec.width = sharp.width;
                          spec.height = sharp.height;
                      });
+        const bool integer_fetch_stage = std::ranges::any_of(images, [](const auto& image) {
+            return image.is_integer && !image.is_storage &&
+                   image.type == AmdGpu::ImageType::Color2D;
+        });
         ForEachSharp(samplers, info->samplers,
                      [&](auto& spec, const auto& desc, AmdGpu::Sampler sharp) {
                          spec.force_unnormalized = sharp.force_unnormalized;
                          spec.force_degamma = sharp.force_degamma;
+                         // Only integer-fetch stages bake sampler addressing into shader code.
+                         // Include both axes so material changes cannot reuse the wrong module.
+                         spec.integer_fetch_clamp_x = integer_fetch_stage ? static_cast<u8>(sharp.clamp_x.Value()) : 0;
+                         spec.integer_fetch_clamp_y = integer_fetch_stage ? static_cast<u8>(sharp.clamp_y.Value()) : 0;
                          spec.integer_fetch_point_clamp =
                              IntegerFetchProgram(info_.pgm_hash) &&
                              sharp.clamp_x.Value()==AmdGpu::ClampMode::ClampLastTexel &&

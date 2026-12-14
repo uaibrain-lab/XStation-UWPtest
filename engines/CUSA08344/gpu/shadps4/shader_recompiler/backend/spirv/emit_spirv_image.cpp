@@ -87,9 +87,9 @@ static bool IntegerSampleAsFetch(EmitContext& ctx, u32 handle) {
            texture.view_type == AmdGpu::ImageType::Color2D;
 }
 
-// The integer fetch workaround is deliberately point/clamp sampling.
-// Never issue an out-of-range mip query or texel read. Apply signed texel
-// offsets before clamping, including offsets supplied through registers.
+// Integer texture sampling on Dozen must use point texel fetches.
+// Address each axis with its guest sampler mode, then bound the final index.
+// Border-color modes still fall back to edge clamp until border values are available.
 static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const IR::Value& offset) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
@@ -103,17 +103,42 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
         ctx.f32_zero_value, ctx.OpConvertUToF(ctx.F32[1], last_level)));
     const Id size = ctx.OpImageQuerySizeLod(ctx.U32[2], image, lod);
     const Id size_f = ctx.OpConvertUToF(ctx.F32[2], size);
-    const Id zero = ctx.OpCompositeConstruct(ctx.F32[2], ctx.f32_zero_value, ctx.f32_zero_value);
-    const Id one = ctx.OpCompositeConstruct(ctx.F32[2], ctx.ConstF32(1.f), ctx.ConstF32(1.f));
-    const Id safe_coords = ctx.OpSelect(ctx.F32[2], ctx.OpIsNan(ctx.U1[2], coords), zero, coords);
-    const Id scaled = ctx.OpFMul(ctx.F32[2], safe_coords, size_f);
-    const Id last = ctx.OpFMax(ctx.F32[2], zero, ctx.OpFSub(ctx.F32[2], size_f, one));
-    Id texel = ctx.OpFloor(ctx.F32[2], scaled);
-    if (!offset.IsEmpty()) {
-        const Id signed_offset = ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
-        texel = ctx.OpFAdd(ctx.F32[2], texel, ctx.OpConvertSToF(ctx.F32[2], signed_offset));
-    }
-    const Id xy = ctx.OpConvertFToU(ctx.U32[2], ctx.OpFClamp(ctx.F32[2], texel, zero, last));
+    const auto sampler = ctx.info.samplers[handle >> 16].GetSharp(ctx.info);
+    const Id offsets = offset.IsEmpty()
+        ? ctx.ConstantNull(ctx.S32[2]) : ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
+    const auto axis = [&](u32 component, AmdGpu::ClampMode mode) {
+        const Id type = ctx.F32[1];
+        const Id z = ctx.f32_zero_value, o = ctx.ConstF32(1.f);
+        const Id two = ctx.ConstF32(2.f);
+        const Id dimension = ctx.OpFMax(type, o, ctx.OpCompositeExtract(type, size_f, component));
+        const Id last = ctx.OpFSub(type, dimension, o);
+        Id coord = ctx.OpCompositeExtract(type, coords, component);
+        const bool repeat = mode == AmdGpu::ClampMode::Wrap;
+        const bool mirror = mode == AmdGpu::ClampMode::Mirror;
+        const bool mirror_once = mode == AmdGpu::ClampMode::MirrorOnceLastTexel ||
+            mode == AmdGpu::ClampMode::MirrorOnceHalfBorder ||
+            mode == AmdGpu::ClampMode::MirrorOnceBorder;
+        Id invalid = ctx.OpIsNan(ctx.U1[1], coord);
+        if (repeat || mirror) {
+            invalid = ctx.OpLogicalOr(ctx.U1[1], invalid, ctx.OpIsInf(ctx.U1[1], coord));
+        }
+        coord = ctx.OpSelect(type, invalid, z, coord);
+        // Reduce periodic coordinates before scaling to avoid float overflow.
+        if (repeat || mirror) coord = ctx.OpFMod(type, coord, repeat ? o : two);
+        if (mirror_once) coord = ctx.OpFAbs(type, coord);
+        const Id delta = ctx.OpConvertSToF(type, ctx.OpCompositeExtract(ctx.S32[1], offsets, component));
+        Id index = ctx.OpFAdd(type, ctx.OpFloor(type, ctx.OpFMul(type, coord, dimension)), delta);
+        if (repeat) {
+            index = ctx.OpFMod(type, index, dimension);
+        } else if (mirror) {
+            const Id period = ctx.OpFMul(type, dimension, two);
+            const Id folded = ctx.OpFMod(type, index, period);
+            index = ctx.OpFMin(type, folded, ctx.OpFSub(type, ctx.OpFSub(type, period, o), folded));
+        }
+        return ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(type, index, z, last));
+    };
+    const Id xy = ctx.OpCompositeConstruct(ctx.U32[2],
+        axis(0, sampler.clamp_x.Value()), axis(1, sampler.clamp_y.Value()));
     const std::array<Id, 1> operands{lod};
     const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, xy,
                                         spv::ImageOperandsMask::Lod, operands);
