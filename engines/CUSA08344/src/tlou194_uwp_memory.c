@@ -6731,7 +6731,11 @@ static void *pager_alloc_back(uintptr_t chunk, const PagerEntry *e, DWORD protec
 
             const DWORD error=GetLastError();
 
-            for (int j=0;j<k;++j) VirtualFree((void*)(chunk+(uintptr_t)j*SMALL_CHUNK),SMALL_CHUNK,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER);
+            for (int j=0;j<k;++j) {
+                const uintptr_t piece=chunk+(uintptr_t)j*SMALL_CHUNK;
+                if (!VirtualFree((void*)piece,SMALL_CHUNK,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
+                    win_fail("pager: rolling back a partial private page-in",piece,SMALL_CHUNK);
+            }
 
             SetLastError(error);
 
@@ -6743,6 +6747,19 @@ static void *pager_alloc_back(uintptr_t chunk, const PagerEntry *e, DWORD protec
 
     return (void*)chunk;
 
+}
+
+/* Called with pager_lock reacquired. Another thread may have paged this
+ * chunk in and a later sweep may have protected it again. Only a resident
+ * chunk with restored protections counts as a completed page-in. If it is
+ * evicted again, the caller must reload its current slot, not reuse fill. */
+static int pager_retry_resident(uintptr_t chunk, PagerEntry *e) {
+    if (e->state==PG_EVICTED) return 0;
+    if (e->state==PG_SWEPT || e->state==PG_EVICTING) {
+        pager_restore(chunk,e);
+        _InterlockedExchangeAdd64(&pager_touched,1);
+    }
+    return e->state==0;
 }
 
 static int pager_page_in_private(uintptr_t chunk, PagerEntry *e, ULONGLONG began) {
@@ -6851,7 +6868,9 @@ static int pager_page_in_private(uintptr_t chunk, PagerEntry *e, ULONGLONG began
 
         pager_take();
 
-        if (e->state!=PG_EVICTED) return 1; /* brought back while the lock was let go */
+        if (pager_retry_resident(chunk,e)) return 1;
+
+        /* Still evicted: the entry may now refer to a different slot. */
 
         if (!table) return 0;
 

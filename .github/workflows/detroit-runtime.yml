@@ -37,6 +37,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_rumble.py
       - name: Detroit pager cancellation source regression
         run: python3 engines/CUSA08344/tests/test_detroit_pager_cancel.py
+      - name: Detroit pager page-in retry regression
+        run: python3 engines/CUSA08344/tests/test_detroit_pager_retry.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
