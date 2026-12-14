@@ -53,7 +53,9 @@ static void EmitBarrierInBlock(IR::Block* block) {
         }
     }
     if (action != BarrierAction::None) {
-        IR::IREmitter ir{*block, --block->end()};
+        // Branch terminators are emitted separately from the IR instruction list.
+        // Synchronize after the last shared access, not before the last instruction.
+        IR::IREmitter ir{*block};
         ir.Barrier();
     }
 }

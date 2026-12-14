@@ -154,3 +154,74 @@ int main() {
     print('PASS: LDS divergent loop exits under enclosing if, uniform exits and nested targets')
 
 test_loop_exit(lds)
+
+def test_lds_block_tail(source):
+    start = source.index('static bool IsLoadShared(')
+    end = source.index('using NodeSet', start) if 'using NodeSet' in source else len(source)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        c = p / 'tail.cpp'
+        exe = p / 'tail'
+        c.write_text(r'''
+#include <cassert>
+#include <list>
+#include <vector>
+#include <cstdint>
+using u32 = uint32_t;
+namespace IR {
+enum class Opcode {Other, LoadSharedU16, LoadSharedU32, LoadSharedU64,
+    SharedAtomicIAdd32, SharedAtomicCmpSwap64, WriteSharedU16, WriteSharedU32,
+    WriteSharedU64, Barrier};
+struct Inst {
+    Opcode op;
+    bool flags = false;
+    Opcode GetOpcode() const { return op; }
+    template<class T> T Flags() const { return flags; }
+};
+struct Block {
+    struct InstructionList : std::list<Inst> {
+        static InstructionList* active;
+        static iterator s_iterator_to(Inst& inst) {
+            for (auto i = active->begin(); i != active->end(); ++i)
+                if (&*i == &inst) return i;
+            assert(false); return active->end();
+        }
+    } instructions;
+    InstructionList& Instructions() { InstructionList::active = &instructions; return instructions; }
+    auto end() { return instructions.end(); }
+};
+Block::InstructionList* Block::InstructionList::active = nullptr;
+struct IREmitter {
+    Block& block;
+    Block::InstructionList::iterator pos;
+    explicit IREmitter(Block& b) : block(b), pos(b.end()) {}
+    IREmitter(Block& b, Block::InstructionList::iterator i) : block(b), pos(i) {}
+    void Barrier() { block.instructions.insert(pos, {Opcode::Barrier}); }
+};
+}
+''' + source[start:end] + r'''
+using O = IR::Opcode;
+static void check(std::initializer_list<O> input, std::initializer_list<O> expected) {
+    IR::Block block;
+    for (auto op : input) block.instructions.push_back({op});
+    EmitBarrierInBlock(&block);
+    std::vector<O> actual;
+    for (const auto& inst : block.instructions) actual.push_back(inst.op);
+    assert(actual == std::vector<O>(expected));
+}
+int main() {
+    check({}, {});
+    check({O::Other}, {O::Other});
+    check({O::WriteSharedU32}, {O::WriteSharedU32, O::Barrier});
+    check({O::LoadSharedU32}, {O::LoadSharedU32, O::Barrier});
+    check({O::WriteSharedU32, O::LoadSharedU32}, {O::WriteSharedU32, O::Barrier, O::LoadSharedU32, O::Barrier});
+    check({O::LoadSharedU32, O::WriteSharedU32}, {O::LoadSharedU32, O::Barrier, O::WriteSharedU32, O::Barrier});
+    check({O::SharedAtomicIAdd32}, {O::SharedAtomicIAdd32, O::Barrier});
+    check({O::WriteSharedU32, O::Other}, {O::WriteSharedU32, O::Other, O::Barrier});
+}
+''')
+        subprocess.run([os.environ.get('CXX','c++'), '-std=c++17', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    print('PASS: LDS barrier follows final shared operation and preserves intra-block hazards')
+
+test_lds_block_tail(lds)
