@@ -784,9 +784,12 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
             addr_reg = addr_reg + 1;
             return get_coord(addr_reg - 1, 0);
         case AmdGpu::ImageType::Color1DArray: // x, slice
+            addr_reg += 2;
+            // Array layer is an index, not a normalized spatial coordinate.
+            return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_addr_reg(addr_reg - 1));
         case AmdGpu::ImageType::Color2D:      // x, y
         case AmdGpu::ImageType::Color2DMsaa:  // x, y
-            addr_reg = addr_reg + 2;
+            addr_reg += 2;
             return ir.CompositeConstruct(get_coord(addr_reg - 2, 0), get_coord(addr_reg - 1, 1));
         case AmdGpu::ImageType::Color2DArray: // x, y, slice
             addr_reg = addr_reg + 3;
@@ -837,7 +840,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
 
     auto converted = ApplyReadNumberConversionVec4(ir, texel, image.GetNumberConversion());
     if (sampler.force_degamma && image.GetNumberFmt() != AmdGpu::NumberFormat::Srgb) {
-        converted = ApplyForceDegamma(ir, texel);
+        converted = ApplyForceDegamma(ir, converted);
     }
     inst.ReplaceUsesWith(converted);
 }
