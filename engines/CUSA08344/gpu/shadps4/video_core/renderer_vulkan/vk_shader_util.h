@@ -16,6 +16,8 @@ namespace Vulkan {
  * @param device The vulkan device handle
  */
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
+// Cache entries may be stale or rejected by a new driver. A null module skips preload.
+vk::ShaderModule TryCompileCachedSPV(std::span<const u32> code, vk::Device device);
 // Guest compute uses otherwise graphics-only PushData words for the X batch
 // base and original X grid width. No extra push-constant storage is needed.
 void DispatchComputeBatches(vk::CommandBuffer cmd, vk::PipelineLayout layout,

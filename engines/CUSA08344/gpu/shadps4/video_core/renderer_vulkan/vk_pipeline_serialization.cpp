@@ -366,10 +366,14 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     vk::ShaderModule module{};
 
-    auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
-    if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
-        it_pgm.value() = std::move(program);
+    // Do not publish a null Program when a cached module is rejected.
+    auto it_pgm = program_cache.find(program->info.pgm_hash);
+    if (it_pgm == program_cache.end()) {
+        module = TryCompileCachedSPV(spv, instance.GetDevice());
+        if (!module) return false;
+        const auto hash = program->info.pgm_hash;
+        it_pgm = program_cache.try_emplace(hash, std::move(program)).first;
+        it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
     } else {
         const auto& it = it_pgm.value()->FindPermut(spec);
         if (it != it_pgm.value()->modules.end()) {
@@ -386,10 +390,16 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
-            module = CompileSPV(spv, instance.GetDevice());
+            // An occupied index with another specialization is a stale cache entry.
+            // Never overwrite a module already referenced by a preloaded pipeline.
+            if (perm_idx < it_pgm.value()->modules.size() &&
+                it_pgm.value()->modules[perm_idx].module) return false;
+            module = TryCompileCachedSPV(spv, instance.GetDevice());
+            if (!module) return false;
+            spec.info = &it_pgm.value()->info;
+            it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
         }
     }
-    it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
 
     // Detroit (2026-11-10), bindless materials: the fragment stage is selected before the vertex
     // stage, and a vertex program's material register was learned only at its first draw, so the

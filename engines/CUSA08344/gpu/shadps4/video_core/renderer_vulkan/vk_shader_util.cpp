@@ -16,6 +16,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/vk_cached_shader.h"
 
 namespace Vulkan {
 
@@ -223,7 +224,11 @@ bool PatchSharedAtomicShadow(std::span<const u32> code, std::vector<u32>& out) {
 }
 } // namespace
 
-vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
+static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device device, bool cached) {
+    if (cached && !HasSpirvFraming(code)) {
+        std::fprintf(stderr,"Pipeline cache: malformed SPIR-V, deferring shader compilation\n");
+        return {};
+    }
     thread_local std::vector<u32> patched;
     if (PatchSharedAtomicShadow(code, patched)) {
         static std::atomic<bool> logged{false};
@@ -267,9 +272,23 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     };
 
     auto [module_result, module] = device.createShaderModule(shader_info);
-    ASSERT_MSG(module_result == vk::Result::eSuccess, "Failed to compile SPIR-V shader: {}",
+    if (cached && module_result != vk::Result::eSuccess &&
+        module_result != vk::Result::eErrorDeviceLost) {
+        std::fprintf(stderr,"Pipeline cache: shader module rejected (%d), deferring compilation\n",
+                     static_cast<int>(module_result));
+        return {};
+    }
+    ASSERT_MSG(module_result == vk::Result::eSuccess && module, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     return module;
+}
+
+vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
+    return CompileSPVImpl(code, device, false);
+}
+
+vk::ShaderModule TryCompileCachedSPV(std::span<const u32> code, vk::Device device) {
+    return CompileSPVImpl(code, device, true);
 }
 
 } // namespace Vulkan
