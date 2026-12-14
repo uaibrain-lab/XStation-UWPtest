@@ -8,6 +8,30 @@
 
 namespace Shader::Gcn {
 
+// GCN float-to-integer conversions saturate, with NaN returning zero.
+// Guard the input to the conversion itself; a select after an out-of-range
+// SPIR-V conversion is not sufficient to avoid undefined behavior.
+static IR::U32 SaturatingConvert32(IR::IREmitter& ir, const IR::F32F64& value, bool sign) {
+    const bool wide = value.Type() == IR::Type::F64;
+    const IR::F32F64 zero = wide ? IR::F32F64{ir.Imm64(0.0)} : IR::F32F64{ir.Imm32(0.0f)};
+    const IR::F32F64 low = wide
+        ? IR::F32F64{ir.Imm64(sign ? -2147483648.0 : 0.0)}
+        : IR::F32F64{ir.Imm32(sign ? -2147483648.0f : 0.0f)};
+    const IR::F32F64 high = wide
+        ? IR::F32F64{ir.Imm64(sign ? 2147483648.0 : 4294967296.0)}
+        : IR::F32F64{ir.Imm32(sign ? 2147483648.0f : 4294967296.0f)};
+    const IR::U1 under = ir.FPLessThan(value, low);
+    const IR::U1 over = ir.FPGreaterThanEqual(value, high);
+    const IR::U1 nan = ir.FPIsNan(value);
+    const IR::U1 invalid = ir.LogicalOr(nan, ir.LogicalOr(under, over));
+    const IR::F32F64 safe{ir.Select(invalid, zero, value)};
+    const IR::U32 converted{ir.ConvertFToI(32, sign, safe)};
+    const IR::U32 bounded{ir.Select(over, ir.Imm32(sign ? 0x7fffffffu : 0xffffffffu),
+        ir.Select(under, ir.Imm32(sign ? 0x80000000u : 0u), converted))};
+    return IR::U32{ir.Select(nan, ir.Imm32(0u), bounded)};
+}
+
+
 void Translator::EmitVectorAlu(const GcnInst& inst) {
     switch (inst.opcode) {
         // VOP2
@@ -137,7 +161,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_CVT_I32_F64:
         return V_CVT_I32_F64(inst);
     case Opcode::V_CVT_U32_F64:
-        SetDst(inst.dst[0], ir.ConvertFToU(32, GetSrc64<IR::F64>(inst.src[0])));
+        SetDst(inst.dst[0], SaturatingConvert32(ir, GetSrc64<IR::F64>(inst.src[0]), false));
         return;
     case Opcode::V_CVT_F64_I32:
         return V_CVT_F64_I32(inst);
@@ -539,6 +563,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_CMP_U64(ConditionOp::TRU, false, true, inst);
 
     case Opcode::V_CMP_CLASS_F32:
+    case Opcode::V_CMPX_CLASS_F32:
+    case Opcode::V_CMP_CLASS_F64:
+    case Opcode::V_CMPX_CLASS_F64:
         return V_CMP_CLASS_F32(inst);
 
         // VOP3a
@@ -1051,7 +1078,7 @@ void Translator::V_MOV(const GcnInst& inst) {
 
 void Translator::V_CVT_I32_F64(const GcnInst& inst) {
     const IR::F64 src0{GetSrc64<IR::F64>(inst.src[0])};
-    SetDst(inst.dst[0], ir.ConvertFToS(32, src0));
+    SetDst(inst.dst[0], SaturatingConvert32(ir, src0, true));
 }
 
 void Translator::V_CVT_F64_I32(const GcnInst& inst) {
@@ -1076,12 +1103,12 @@ void Translator::V_CVT_F32_U32(const GcnInst& inst) {
 
 void Translator::V_CVT_U32_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    SetDst(inst.dst[0], ir.ConvertFToU(32, src0));
+    SetDst(inst.dst[0], SaturatingConvert32(ir, src0, false));
 }
 
 void Translator::V_CVT_I32_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    SetDst(inst.dst[0], ir.ConvertFToS(32, src0));
+    SetDst(inst.dst[0], SaturatingConvert32(ir, src0, true));
 }
 
 void Translator::V_CVT_F16_F32(const GcnInst& inst) {
@@ -1117,12 +1144,12 @@ void Translator::V_CVT_F32_F16(const GcnInst& inst) {
 
 void Translator::V_CVT_RPI_I32_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    SetDst(inst.dst[0], ir.ConvertFToI(32, true, ir.FPFloor(ir.FPAdd(src0, ir.Imm32(0.5f)))));
+    SetDst(inst.dst[0], SaturatingConvert32(ir, ir.FPFloor(ir.FPAdd(src0, ir.Imm32(0.5f))), true));
 }
 
 void Translator::V_CVT_FLR_I32_F32(const GcnInst& inst) {
     const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    SetDst(inst.dst[0], ir.ConvertFToI(32, true, ir.FPFloor(src0)));
+    SetDst(inst.dst[0], SaturatingConvert32(ir, ir.FPFloor(src0), true));
 }
 
 void Translator::V_CVT_OFF_F32_I4(const GcnInst& inst) {
@@ -1499,25 +1526,43 @@ void Translator::V_CMP_U64(ConditionOp op, bool is_signed, bool set_exec, const 
 }
 
 void Translator::V_CMP_CLASS_F32(const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::U32 src1{GetSrc(inst.src[1])};
-    IR::U1 value;
-    if (src1.IsImmediate()) {
-        const auto class_mask = static_cast<IR::FloatClassFunc>(src1.U32());
-        if ((class_mask & IR::FloatClassFunc::NaN) == IR::FloatClassFunc::NaN) {
-            value = ir.FPIsNan(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Infinity) == IR::FloatClassFunc::Infinity) {
-            value = ir.FPIsInf(src0);
-        } else if ((class_mask & IR::FloatClassFunc::Negative) == IR::FloatClassFunc::Negative) {
-            value = ir.FPLessThanEqual(src0, ir.Imm32(-0.f));
-        } else {
-            UNREACHABLE_MSG("Unsupported float class mask: {:#x}", static_cast<u32>(class_mask));
-        }
+    const bool wide = inst.opcode == Opcode::V_CMP_CLASS_F64 ||
+                      inst.opcode == Opcode::V_CMPX_CLASS_F64;
+    const bool set_exec = inst.opcode == Opcode::V_CMPX_CLASS_F32 ||
+                          inst.opcode == Opcode::V_CMPX_CLASS_F64;
+    const IR::U32 mask{GetSrc(inst.src[1])};
+    IR::U32 hi{}, lo = ir.Imm32(0u);
+    if (wide) {
+        const auto words = ir.UnpackDouble2x32(GetSrc64<IR::F64>(inst.src[0]));
+        lo = IR::U32{ir.CompositeExtract(words, 0)};
+        hi = IR::U32{ir.CompositeExtract(words, 1)};
     } else {
-        // We don't know the type yet, delay its resolution.
-        value = ir.FPCmpClass32(src0, src1);
+        hi = ir.BitCast<IR::U32>(GetSrc<IR::F32>(inst.src[0]));
     }
-    SetDst64(inst.dst[1], ir.Ballot(value));
+    const u32 exp_mask = wide ? 0x7ff00000u : 0x7f800000u;
+    const u32 frac_mask = wide ? 0x000fffffu : 0x007fffffu;
+    const u32 quiet_mask = wide ? 0x00080000u : 0x00400000u;
+    const IR::U1 negative = ir.INotEqual(ir.BitwiseAnd(hi, ir.Imm32(0x80000000u)), ir.Imm32(0u));
+    const IR::U32 exponent{ir.BitwiseAnd(hi, ir.Imm32(exp_mask))};
+    const IR::U1 exp_zero = ir.IEqual(exponent, ir.Imm32(0u));
+    const IR::U1 exp_full = ir.IEqual(exponent, ir.Imm32(exp_mask));
+    const IR::U1 fraction_zero = ir.IEqual(
+        ir.BitwiseOr(ir.BitwiseAnd(hi, ir.Imm32(frac_mask)), lo), ir.Imm32(0u));
+    const IR::U1 quiet = ir.INotEqual(ir.BitwiseAnd(hi, ir.Imm32(quiet_mask)), ir.Imm32(0u));
+    // IEEE classes in GCN mask bit order; each value belongs to exactly one.
+    const IR::U32 normal{ir.Select(negative, ir.Imm32(3u), ir.Imm32(8u))};
+    const IR::U32 subnormal{ir.Select(negative, ir.Imm32(4u), ir.Imm32(7u))};
+    const IR::U32 zero{ir.Select(negative, ir.Imm32(5u), ir.Imm32(6u))};
+    const IR::U32 infinity{ir.Select(negative, ir.Imm32(2u), ir.Imm32(9u))};
+    const IR::U32 nan{ir.Select(quiet, ir.Imm32(1u), ir.Imm32(0u))};
+    const IR::U32 finite{ir.Select(exp_zero, ir.Select(fraction_zero, zero, subnormal), normal)};
+    const IR::U32 nonfinite{ir.Select(fraction_zero, infinity, nan)};
+    const IR::U32 index{ir.Select(exp_full, nonfinite, finite)};
+    const IR::U1 matches = ir.INotEqual(
+        ir.BitwiseAnd(mask, ir.ShiftLeftLogical(ir.Imm32(1u), index)), ir.Imm32(0u));
+    const IR::U1 active = ir.LogicalAnd(ir.GetExec(), matches);
+    if (set_exec) ir.SetExec(active);
+    SetDst64(inst.dst[1], ir.Ballot(active));
 }
 
 // VOP3a
