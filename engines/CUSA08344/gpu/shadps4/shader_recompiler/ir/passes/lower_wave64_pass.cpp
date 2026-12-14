@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -141,6 +143,26 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             }
         }
     }
+    const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
+    // Filter LDS-dependent operations before classifying mask provenance.
+    // A ballot which cannot be lowered must be classified as native.
+    const auto needs_scratch = [](const IR::Inst* inst) {
+        const auto op = inst->GetOpcode();
+        return op == IR::Opcode::Ballot || op == IR::Opcode::ReadLane ||
+               op == IR::Opcode::ReadFirstLane;
+    };
+    if (std::ranges::any_of(worklist, needs_scratch)) {
+        // Each invocation owns a word, avoiding concurrent non-atomic writes.
+        const u32 scratch_size = num_threads * sizeof(u32);
+        if (scratch_base > profile.max_shared_memory_size ||
+            scratch_size > profile.max_shared_memory_size - scratch_base) {
+            LOG_WARNING(Render_Recompiler, "Insufficient shared memory for wave64 LDS operations; retaining arithmetic masks");
+            std::erase_if(worklist, needs_scratch);
+        } else {
+            program.info.shared_memory_scratch_size =
+                scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
+        }
+    }
     // God of War port (2026-11-03): an InverseBallot over a mask built from lowered Ballots (64-lane
     // masks) tests the bit of the invocation's lane in the 64-lane wave. Left native it tested bits
     // 0..31 in both halves: in the tile-list builder (cs 0x417fd8da) lanes 32-40 took the bits of
@@ -238,25 +260,6 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
         return;
     }
 
-    const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
-    // Only the cross-lane reads and ballots communicate through LDS. Mask
-    // extraction and inverse ballots are arithmetic and need no scratch.
-    const bool needs_scratch = std::ranges::any_of(worklist, [](const IR::Inst* inst) {
-        const auto op = inst->GetOpcode();
-        return op == IR::Opcode::Ballot || op == IR::Opcode::ReadLane ||
-               op == IR::Opcode::ReadFirstLane;
-    });
-    if (needs_scratch) {
-        // Each invocation owns a word, avoiding concurrent non-atomic writes.
-        const u32 scratch_size = num_threads * sizeof(u32);
-        if (scratch_base > profile.max_shared_memory_size ||
-            scratch_size > profile.max_shared_memory_size - scratch_base) {
-            LOG_WARNING(Render_Recompiler, "Insufficient shared memory for safe wave64 lowering");
-            return;
-        }
-        program.info.shared_memory_scratch_size =
-            scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
-    }
 
     for (IR::Inst* inst : worklist) {
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());

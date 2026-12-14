@@ -143,7 +143,8 @@ test_mask_provenance(s)
 
 def test_scratch_budget(source):
     start = source.index('    const u32 scratch_base = Common::AlignUp')
-    end = source.index('\n    for (IR::Inst* inst : worklist)', start)
+    marker = '    // God of War port (2026-11-03): an InverseBallot'
+    end = source.index(marker, start) if marker in source[start:] else len(source)
     budget = source[start:end].replace('return;', 'return false;')
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp)
@@ -164,33 +165,40 @@ struct Program {Info info;};
 struct RuntimeInfo {struct {struct {u32 shared_memory_size;} cs;} hw;};
 struct Profile {u32 max_shared_memory_size;};
 #define LOG_WARNING(...) ((void)0)
-static bool run(const std::vector<IR::Inst*>& worklist, u32 num_threads,
+static bool run(std::vector<IR::Inst*>& worklist, u32 num_threads,
                 RuntimeInfo runtime_info, Profile profile, Program& program) {
 ''' + budget + r'''
-    return true;
+    return !worklist.empty();
 }
 int main(){
     using O=IR::Opcode;
     IR::Inst mask{O::InverseBallot},lt{O::GetAttributeU32},ballot{O::Ballot},
              lane{O::ReadLane},first{O::ReadFirstLane};
-    auto check=[&](std::vector<IR::Inst*> w,u32 used,u32 cap,bool ok,u32 scratch){
+    auto check=[&](std::vector<IR::Inst*> w,u32 used,u32 cap,
+                   std::vector<IR::Inst*> expected,u32 scratch){
         Program p;
-        assert(run(w,64,{{{used}}},{cap},p)==ok);
+        assert(run(w,64,{{{used}}},{cap},p)==!expected.empty());
+        assert(w==expected);
         assert(p.info.shared_memory_scratch_size==scratch);
     };
-    check({&mask},32768,32768,true,0);
-    check({&lt},32768,32768,true,0);
-    check({&mask,&lt},32767,32768,true,0);
-    check({&ballot},32768,32768,false,0);
-    check({&lane},32512,32768,true,256);
-    check({&first},32513,32768,false,0);
-    check({&mask,&ballot},32511,32768,true,257);
-    check({&mask,&lane},32768,32768,false,0);
+    check({&mask},32768,32768,{&mask},0);
+    check({&lt},32768,32768,{&lt},0);
+    check({&mask,&lt},32767,32768,{&mask,&lt},0);
+    check({&mask,&ballot},32768,32768,{&mask},0);
+    check({&ballot},32768,32768,{},0);
+    check({&lane},32512,32768,{&lane},256);
+    check({&first},32513,32768,{},0);
+    check({&mask,&ballot},32511,32768,{&mask,&ballot},257);
+    check({&mask,&lane},32768,32768,{&mask},0);
+    check({&ballot,&lt,&lane,&mask,&first},32768,32768,{&lt,&mask},0);
+    check({&ballot,&lt,&lane,&mask,&first},0,32768,{&ballot,&lt,&lane,&mask,&first},256);
 }
 ''')
         subprocess.run([os.environ.get('CXX','c++'), '-std=c++20', str(c), '-o', str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
-    print('PASS: Wave64 mask-only lowering without LDS, exact capacity, alignment and scratch rejection')
+        subprocess.run([str(exe)], check=True, cwd=tmp)
+    if marker in source:
+        assert source.index('std::erase_if(worklist, needs_scratch)') < source.index('std::set<const IR::Inst*> lowered_ballots')
+    print('PASS: Wave64 scratch budget, retained arithmetic, rejected LDS, and provenance order')
 
 test_scratch_budget(s)
 
