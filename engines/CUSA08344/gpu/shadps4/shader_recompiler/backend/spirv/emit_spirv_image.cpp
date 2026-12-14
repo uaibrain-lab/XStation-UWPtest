@@ -89,7 +89,8 @@ static bool IntegerSampleAsFetch(EmitContext& ctx, u32 handle) {
 
 // Integer texture sampling on Dozen must use point texel fetches.
 // Address each axis with its guest sampler mode, then bound the final index.
-// Border-color modes still fall back to edge clamp until border values are available.
+// Built-in border colors are returned without performing an out-of-bounds fetch.
+// Custom borders use opaque black, as on the host without custom-border support.
 static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const IR::Value& offset) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
@@ -114,7 +115,7 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
     const Id size_f = ctx.OpConvertUToF(ctx.F32[2], size);
     const Id offsets = offset.IsEmpty()
         ? ctx.ConstantNull(ctx.S32[2]) : ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
-    const auto axis = [&](u32 component, AmdGpu::ClampMode mode) {
+    const auto axis = [&](u32 component, AmdGpu::ClampMode mode) -> std::pair<Id, Id> {
         const Id type = ctx.F32[1];
         const Id z = ctx.f32_zero_value, o = ctx.ConstF32(1.f);
         const Id two = ctx.ConstF32(2.f);
@@ -143,14 +144,49 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
             const Id folded = ctx.OpFMod(type, index, period);
             index = ctx.OpFMin(type, folded, ctx.OpFSub(type, ctx.OpFSub(type, period, o), folded));
         }
-        return ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(type, index, z, last));
+        // Point sampling selects a texel, or the border if the addressed
+        // texel is outside the image. Preserve this predicate before clamping.
+        // Half-border uses the same nearest-texel convention as the host's
+        // existing clamp-to-border approximation.
+        const bool border = mode == AmdGpu::ClampMode::ClampBorder ||
+            mode == AmdGpu::ClampMode::ClampHalfBorder ||
+            mode == AmdGpu::ClampMode::MirrorOnceBorder ||
+            mode == AmdGpu::ClampMode::MirrorOnceHalfBorder;
+        const Id outside = border
+            ? ctx.OpLogicalOr(ctx.U1[1], ctx.OpFOrdLessThan(ctx.U1[1], index, z),
+                              ctx.OpFOrdGreaterThanEqual(ctx.U1[1], index, dimension))
+            : Id{};
+        const Id bounded = ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(type, index, z, last));
+        return {bounded, outside};
     };
-    const Id xy = ctx.OpCompositeConstruct(ctx.U32[2],
-        axis(0, sampler.clamp_x.Value()), axis(1, sampler.clamp_y.Value()));
+    const auto [x, x_border] = axis(0, sampler.clamp_x.Value());
+    const auto [y, y_border] = axis(1, sampler.clamp_y.Value());
+    const Id xy = ctx.OpCompositeConstruct(ctx.U32[2], x, y);
     const std::array<Id, 1> operands{lod};
     const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, xy,
                                         spv::ImageOperandsMask::Lod, operands);
-    return ctx.OpBitcast(ctx.F32[4], sampled);
+    const Id value = ctx.OpBitcast(ctx.U32[4], sampled);
+    if (!Sirit::ValidId(x_border) && !Sirit::ValidId(y_border)) {
+        return ctx.OpBitcast(ctx.F32[4], value);
+    }
+    const Id outside = !Sirit::ValidId(x_border) ? y_border :
+        !Sirit::ValidId(y_border) ? x_border :
+        ctx.OpLogicalOr(ctx.U1[1], x_border, y_border);
+    const auto border_type = sampler.border_color_type.Value();
+    // These are integer values, not the bit patterns of 1.0f. A bitcast
+    // into the IR's F32x4 carrier is performed only after selecting them.
+    const u32 rgb = border_type == AmdGpu::BorderColor::White ? 1u : 0u;
+    const u32 alpha = border_type == AmdGpu::BorderColor::TransparentBlack ? 0u : 1u;
+    if (border_type == AmdGpu::BorderColor::Custom) {
+        LOG_WARNING(Render_Vulkan, "Integer texture custom border color unavailable, using opaque black");
+    }
+    const auto component = [&](u32 c) {
+        return ctx.OpSelect(ctx.U32[1], outside, ctx.ConstU32(c == 3 ? alpha : rgb),
+                            ctx.OpCompositeExtract(ctx.U32[1], value, c));
+    };
+    const Id result = ctx.OpCompositeConstruct(ctx.U32[4], component(0), component(1),
+                                                component(2), component(3));
+    return ctx.OpBitcast(ctx.F32[4], result);
 }
 
 // Convert normalized derivatives to texel-space footprint, then choose a
