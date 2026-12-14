@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_allocation_retry.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
@@ -227,9 +228,10 @@ bool UniqueImage::TryCreate(const vk::ImageCreateInfo& image_ci) {
             LogHeaps(allocator, device, image_ci);
         }
     }
-    // bbport: out of memory past the budget too (AMD keeps render targets in VRAM only, so a
-    // 4 GB card has no system memory to fall back on): the caller frees memory and tries again.
-    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+    // On Xbox the driver and guest share the app commit limit. Host-memory
+    // exhaustion must also reach the caller's reclamation path, not the fatal
+    // assertion. Only device OOM justifies relaxing VMA's heap budget above.
+    if (Vulkan::IsRecoverableAllocationError(result)) {
         allocation = {};
         return false;
     }

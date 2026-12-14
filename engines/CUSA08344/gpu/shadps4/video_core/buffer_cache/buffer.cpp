@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_allocation_retry.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -103,24 +104,24 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         VkBuffer unsafe_buffer{};
         VkResult result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
                                           &allocation, out_alloc_info);
+        VmaAllocationCreateInfo retry_ci = alloc_ci;
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             // bbport: VRAM full: past the budget, in system memory if need be (see image.cpp).
             Vulkan::NoteOverBudget("buffer");
-            VmaAllocationCreateInfo over_budget = alloc_ci;
-            over_budget.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-            result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &over_budget, &unsafe_buffer,
+            retry_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &retry_ci, &unsafe_buffer,
                                      &allocation, out_alloc_info);
-            // 2026-10-31 (Xbox wall test: a large buffer failed with ~440 MiB of commit left):
-            // GPU memory is the same commit as guest memory there, so cold guest memory goes to
-            // the pager's file and the allocation is tried again, a bigger room each time.
-            for (int attempt = 0; attempt < 3 && result == VK_ERROR_OUT_OF_DEVICE_MEMORY; ++attempt) {
-                if (!runtime_memory_make_room(u64(buffer_ci.size) + (u64(64) << 20 << attempt))) {
-                    break;
-                }
-                result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &over_budget, &unsafe_buffer,
-                                         &allocation, out_alloc_info);
-            }
         }
+        // Both host and device OOM may be caused by the shared UWP commit limit.
+        // Keep the original heap policy for host OOM; only device OOM relaxes it.
+        result = Vulkan::RetryAllocationWithRoom(result,
+            [&](int attempt) {
+                return runtime_memory_make_room(u64(buffer_ci.size) + (u64(64) << 20 << attempt));
+            },
+            [&] {
+                return vmaCreateBuffer(allocator, &buffer_ci_unsafe, &retry_ci, &unsafe_buffer,
+                                       &allocation, out_alloc_info);
+            });
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};
