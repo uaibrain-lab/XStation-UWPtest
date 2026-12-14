@@ -87,22 +87,36 @@ static bool IntegerSampleAsFetch(EmitContext& ctx, u32 handle) {
            texture.view_type == AmdGpu::ImageType::Color2D;
 }
 
-static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod, const IR::Value& offset) {
+// The integer fetch workaround is deliberately point/clamp sampling.
+// Never issue an out-of-range mip query or texel read. Apply signed texel
+// offsets before clamping, including offsets supplied through registers.
+static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const IR::Value& offset) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     ctx.AddCapability(spv::Capability::ImageQuery);
+    const Id levels = ctx.OpImageQueryLevels(ctx.U32[1], image);
+    const Id last_level = ctx.OpISub(ctx.U32[1],
+        ctx.OpUMax(ctx.U32[1], levels, ctx.u32_one_value), ctx.u32_one_value);
+    const Id safe_lod = ctx.OpSelect(ctx.F32[1], ctx.OpIsNan(ctx.U1[1], lod_f),
+                                      ctx.f32_zero_value, lod_f);
+    const Id lod = ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(ctx.F32[1], safe_lod,
+        ctx.f32_zero_value, ctx.OpConvertUToF(ctx.F32[1], last_level)));
     const Id size = ctx.OpImageQuerySizeLod(ctx.U32[2], image, lod);
     const Id size_f = ctx.OpConvertUToF(ctx.F32[2], size);
     const Id zero = ctx.OpCompositeConstruct(ctx.F32[2], ctx.f32_zero_value, ctx.f32_zero_value);
     const Id one = ctx.OpCompositeConstruct(ctx.F32[2], ctx.ConstF32(1.f), ctx.ConstF32(1.f));
-    const Id scaled = ctx.OpFMul(ctx.F32[2], coords, size_f);
-    const Id clamped = ctx.OpFClamp(ctx.F32[2], scaled, zero, ctx.OpFSub(ctx.F32[2], size_f, one));
-    const Id xy = ctx.OpConvertFToU(ctx.U32[2], clamped);
-    ImageOperands operands;
-    operands.Add(spv::ImageOperandsMask::Lod, lod);
-    operands.AddOffset(ctx, offset);
-    const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, xy, operands.mask,
-                                        operands.operands);
+    const Id safe_coords = ctx.OpSelect(ctx.F32[2], ctx.OpIsNan(ctx.U1[2], coords), zero, coords);
+    const Id scaled = ctx.OpFMul(ctx.F32[2], safe_coords, size_f);
+    const Id last = ctx.OpFMax(ctx.F32[2], zero, ctx.OpFSub(ctx.F32[2], size_f, one));
+    Id texel = ctx.OpFloor(ctx.F32[2], scaled);
+    if (!offset.IsEmpty()) {
+        const Id signed_offset = ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
+        texel = ctx.OpFAdd(ctx.F32[2], texel, ctx.OpConvertSToF(ctx.F32[2], signed_offset));
+    }
+    const Id xy = ctx.OpConvertFToU(ctx.U32[2], ctx.OpFClamp(ctx.F32[2], texel, zero, last));
+    const std::array<Id, 1> operands{lod};
+    const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, xy,
+                                        spv::ImageOperandsMask::Lod, operands);
     return ctx.OpBitcast(ctx.F32[4], sampled);
 }
 
@@ -129,32 +143,13 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
             samp.xy_mag_filter.Value()==AmdGpu::Filter::Point &&
             samp.xy_min_filter.Value()==AmdGpu::Filter::Point &&
             !samp.force_unnormalized.Value() && !Sirit::ValidId(bias) && offset.IsEmpty();
-        if(exact_point_case) {
-            const auto& texture=ctx.images[index];
-            const Id loaded=ctx.OpLoad(texture.image_type,texture.id);
-            ctx.AddCapability(spv::Capability::ImageQuery);
-            const Id size=ctx.OpImageQuerySizeLod(ctx.U32[2],loaded,ctx.u32_zero_value);
-            const Id size_f=ctx.OpConvertUToF(ctx.F32[2],size);
-            const Id zero=ctx.OpCompositeConstruct(ctx.F32[2],ctx.f32_zero_value,ctx.f32_zero_value);
-            const Id one=ctx.OpCompositeConstruct(ctx.F32[2],ctx.ConstF32(1.f),ctx.ConstF32(1.f));
-            // For non-negative coordinates truncation equals floor. Clamp before
-            // converting, including u/v=1, negative and over-edge coordinates.
-            const Id unit=ctx.OpFClamp(ctx.F32[2],coords,zero,one);
-            const Id scaled=ctx.OpFMul(ctx.F32[2],unit,size_f);
-            const Id last=ctx.OpFSub(ctx.F32[2],size_f,one);
-            const Id clamped=ctx.OpFClamp(ctx.F32[2],scaled,zero,last);
-            const Id xy=ctx.OpConvertFToU(ctx.U32[2],clamped);
-            const std::array<Id,1> operands{ctx.u32_zero_value};
-            const Id sampled=ctx.OpImageFetch(texture.data_types->Get(4),loaded,xy,
-                spv::ImageOperandsMask::Lod,operands);
-            std::fprintf(stderr,"TLOU integer fetch applied: shader=%016llx image=%u point-clamp single-mip\n",
-                (unsigned long long)ctx.info.pgm_hash,index);std::fflush(stderr);
-            return ctx.OpBitcast(ctx.F32[4],sampled);
+        if (exact_point_case) {
+            return IntegerFetch(ctx, handle, coords, ctx.f32_zero_value, offset);
         }
     }
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
     if (IntegerSampleAsFetch(ctx, handle)) {
-        return IntegerFetch(ctx, handle, coords, ctx.u32_zero_value, offset);
+        return IntegerFetch(ctx, handle, coords, ctx.f32_zero_value, offset);
     }
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
@@ -173,7 +168,7 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
                               const IR::Value& offset) {
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
     if (IntegerSampleAsFetch(ctx, handle)) {
-        return IntegerFetch(ctx, handle, coords, ctx.OpConvertFToU(ctx.U32[1], lod), offset);
+        return IntegerFetch(ctx, handle, coords, lod, offset);
     }
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
