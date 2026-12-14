@@ -115,7 +115,8 @@ static bool IntegerArray(AmdGpu::ImageType type) {
 // Address each axis with its guest sampler mode, then bound the final index.
 // Built-in border colors are returned without performing an out-of-bounds fetch.
 // Custom borders use opaque black, as on the host without custom-border support.
-static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const IR::Value& offset) {
+static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const IR::Value& offset,
+                       bool gather = false, s32 tap_x = 0, s32 tap_y = 0) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     ctx.AddCapability(spv::Capability::ImageQuery);
@@ -132,7 +133,7 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
     // Integer formats cannot blend between mip levels. Use the nearest level.
     const Id rounded_lod = ctx.OpFloor(ctx.F32[1],
         ctx.OpFAdd(ctx.F32[1], bounded_lod, ctx.ConstF32(0.5f)));
-    const Id lod = sampler.mip_filter.Value() == AmdGpu::MipFilter::None
+    const Id lod = gather || sampler.mip_filter.Value() == AmdGpu::MipFilter::None
         ? ctx.u32_zero_value : ctx.OpConvertFToU(ctx.U32[1],
             ctx.OpFClamp(ctx.F32[1], rounded_lod, ctx.f32_zero_value, last_f));
     const u32 spatial = IntegerSpatialDimensions(texture.view_type);
@@ -165,8 +166,14 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
         // Reduce periodic coordinates before scaling to avoid float overflow.
         if (repeat || mirror) coord = ctx.OpFMod(type, coord, repeat ? o : two);
         if (mirror_once) coord = ctx.OpFAbs(type, coord);
-        const Id delta = ctx.OpConvertSToF(type, extract(offsets, ctx.S32[1], spatial, component));
-        Id index = ctx.OpFAdd(type, ctx.OpFloor(type, ctx.OpFMul(type, coord, dimension)), delta);
+        Id delta = ctx.OpConvertSToF(type, extract(offsets, ctx.S32[1], spatial, component));
+        Id position = ctx.OpFMul(type, coord, dimension);
+        if (gather) {
+            // Gather samples the 2x2 footprint of linear filtering, not nearest.
+            position = ctx.OpFSub(type, position, ctx.ConstF32(0.5f));
+            delta = ctx.OpFAdd(type, delta, ctx.ConstF32(static_cast<float>(component == 0 ? tap_x : tap_y)));
+        }
+        Id index = ctx.OpFAdd(type, ctx.OpFloor(type, position), delta);
         if (repeat) {
             index = ctx.OpFMod(type, index, dimension);
         } else if (mirror) {
@@ -388,6 +395,20 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                    const IR::Value& offset) {
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
     const auto& texture = ctx.images[handle & 0xFFFF];
+    if (IntegerSampleAsFetch(ctx, handle) &&
+        IntegerSpatialDimensions(texture.view_type) == 2) {
+        const u32 comp = inst->Flags<IR::TextureInstInfo>().gather_comp.Value();
+        // Vulkan gather component order: (i0,j1), (i1,j1), (i1,j0), (i0,j0).
+        // Each tap gets independent wrap/clamp/border handling and keeps
+        // the same array layer. Gather uses the base level of the image view.
+        const auto tap = [&](s32 x, s32 y) {
+            const Id sample = IntegerFetch(ctx, handle, coords, ctx.f32_zero_value,
+                                           offset, true, x, y);
+            return ctx.OpCompositeExtract(ctx.F32[1], sample, comp);
+        };
+        return ctx.OpCompositeConstruct(ctx.F32[4], tap(0, 1), tap(1, 1),
+                                        tap(1, 0), tap(0, 0));
+    }
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
