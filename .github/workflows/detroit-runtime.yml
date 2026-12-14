@@ -29,6 +29,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_standalone_host.py
       - name: Detroit virtual controller regression
         run: python3 engines/CUSA08344/tests/test_detroit_pad.py
+      - name: Detroit savedata transaction regression
+        run: python3 engines/CUSA08344/tests/test_detroit_savedata.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

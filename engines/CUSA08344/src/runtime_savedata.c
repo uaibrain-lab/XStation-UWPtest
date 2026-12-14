@@ -432,6 +432,58 @@ static ABI int32_t memory_setup(int32_t user, uint64_t size, const Param *param)
     if (!r) printf("Runtime: save data memory ready (%llu bytes)\n",(unsigned long long)size);
     return r;
 }
+typedef struct { void *buf; uint64_t size; int64_t offset; uint8_t reserved[40]; } MemoryData2;
+/* One transaction for all memory ranges. Keep the previous file intact on
+ * invalid input, short writes, disk-full, failed flush or failed replacement.
+ * Caller holds lock throughout; preserve any bytes beyond the logical size. */
+static int32_t memory_write_batch_locked(int32_t user,const MemoryData2 *data,uint32_t count) {
+    if(!memory_size||user!=memory_user)return ERR_MEMORY_NOT_READY;
+    int changed=0;
+    for(uint32_t i=0;i<count;++i){
+        const MemoryData2 *d=&data[i];
+        if(!d->buf||d->offset<0||(uint64_t)d->offset>memory_size||
+           d->size>memory_size-(uint64_t)d->offset||d->size>SIZE_MAX)return ERR_PARAMETER;
+        changed|=d->size!=0;
+    }
+    if(!changed)return 0;
+    char temp[sizeof(memory_path)+32];
+    int n=snprintf(temp,sizeof(temp),"%s.write.tmp",memory_path);
+    if(n<0||(size_t)n>=sizeof(temp))return ERR_INTERNAL;
+    FILE *src=fopen(memory_path,"rb");
+    if(!src)return ERR_INTERNAL;
+    FILE *dst=fopen(temp,"wb");
+    if(!dst){fclose(src);return ERR_INTERNAL;}
+    unsigned char copy[16384];
+    size_t got;uint64_t copied=0;
+    int failed=0;
+    while((got=fread(copy,1,sizeof(copy),src))!=0){
+        if(fwrite(copy,1,got,dst)!=got){failed=1;break;}
+        copied+=got;
+    }
+    if(ferror(src)||copied<memory_size)failed=1;
+    if(fclose(src))failed=1;
+    for(uint32_t i=0;i<count&&!failed;++i){
+        const MemoryData2 *d=&data[i];
+        if(!d->size)continue;
+        if(save_seek(dst,d->offset,SEEK_SET)){failed=1;break;}
+        runtime_memory_pager_pin(d->buf,d->size,1);
+        for(uint64_t at=0;at<d->size;at+=4096)
+            (void)*(const volatile unsigned char *)((const char*)d->buf+at);
+        if(fwrite(d->buf,1,(size_t)d->size,dst)!=d->size)failed=1;
+        runtime_memory_pager_pin(d->buf,d->size,-1);
+    }
+    if(!failed&&save_flush(dst))failed=1;
+    if(fclose(dst))failed=1;
+    if(!failed){
+#ifdef _WIN32
+        if(!MoveFileExA(temp,memory_path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))failed=1;
+#else
+        if(rename(temp,memory_path))failed=1;
+#endif
+    }
+    if(failed){remove(temp);return ERR_INTERNAL;}
+    ++memory_writes;return 0;
+}
 static int32_t memory_io(int32_t user,void *buffer, uint64_t size, int64_t offset, int write) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (!buffer || offset<0) return ERR_PARAMETER;
@@ -444,7 +496,14 @@ static int32_t memory_io(int32_t user,void *buffer, uint64_t size, int64_t offse
     if (!memory_size || user!=memory_user) { pthread_mutex_unlock(&lock); return ERR_MEMORY_NOT_READY; }
     if ((uint64_t)offset>memory_size || size>memory_size-(uint64_t)offset || size>SIZE_MAX) { pthread_mutex_unlock(&lock); return ERR_PARAMETER; }
     if (!size) { pthread_mutex_unlock(&lock); return 0; }
-    FILE *f=fopen(memory_path,write?"r+b":"rb");
+    if(write){
+        MemoryData2 d={.buf=buffer,.size=size,.offset=offset};
+        int32_t r=memory_write_batch_locked(user,&d,1);
+        pthread_mutex_unlock(&lock);
+        if(timing_start)runtime_file_note_time("savemem_set","/savedata memory",size,r,timing_start);
+        return r;
+    }
+    FILE *f=fopen(memory_path,"rb");
     int32_t r=ERR_INTERNAL;
     if (!f) { pthread_mutex_unlock(&lock); return ERR_INTERNAL; }
     /* The C runtime hands large transfers to the system with the guest buffer: in memory,
@@ -472,7 +531,7 @@ static ABI int32_t memory_set(int32_t user, void *buffer, uint64_t size, int64_t
  * SDK's: setup {option, user, size, icon size, param*, icon*, slot}, result {existed size},
  * get {user, data*, param*, icon*, slot}, set {user, data*, param*, icon*, count, slot},
  * data {buffer, size, offset}. */
-typedef struct { void *buf; uint64_t size; int64_t offset; uint8_t reserved[40]; } MemoryData2;
+
 typedef struct { uint32_t option; int32_t user; uint64_t size, icon_size; const Param *param; const void *icon; uint32_t slot; uint8_t reserved[20]; } MemorySetup2;
 typedef struct { uint64_t existed; uint8_t reserved[16]; } MemorySetupResult2;
 typedef struct { int32_t user; uint8_t pad[4]; MemoryData2 *data; Param *param; void *icon; uint32_t slot; uint8_t reserved[28]; } MemoryGet2;
@@ -511,12 +570,9 @@ static ABI int32_t memory_get2(const MemoryGet2 *g) {
 static ABI int32_t memory_set2(const MemorySet2 *s) {
     if (!s || s->count>1024) return ERR_PARAMETER;
     if (!initialized) return ERR_NOT_INITIALIZED;
-    for (uint32_t i=0; s->data && i<(s->count ? s->count : 1); ++i) {
-        const int32_t r=memory_io(s->user,s->data[i].buf,s->data[i].size,s->data[i].offset,1);
-        if (r) return r;
-    }
     pthread_mutex_lock(&lock);
     int32_t r=(!memory_size||s->user!=memory_user)?ERR_MEMORY_NOT_READY:0;
+    if(!r&&s->data)r=memory_write_batch_locked(s->user,s->data,s->count?s->count:1);
     if(!r&&s->param&&write_param(memory_meta,s->param))r=ERR_INTERNAL;
     if(!r&&s->icon){
         const Icon *icon=s->icon;
