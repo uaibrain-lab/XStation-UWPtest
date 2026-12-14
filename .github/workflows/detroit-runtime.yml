@@ -27,6 +27,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_audio3d.py
       - name: Standalone host source isolation
         run: python3 engines/CUSA08344/tests/test_standalone_host.py
+      - name: Detroit virtual controller regression
+        run: python3 engines/CUSA08344/tests/test_detroit_pad.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

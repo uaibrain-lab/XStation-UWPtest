@@ -615,6 +615,9 @@ struct App : ApplicationT<App> {
     Button startButton{nullptr};
 
     DispatcherTimer timer{nullptr};
+#ifdef XSTATION_DETROIT_STANDALONE
+    DispatcherTimer inputTimer{nullptr};
+#endif
 
     std::ofstream memoryLog;
 
@@ -791,7 +794,8 @@ struct App : ApplicationT<App> {
 
         // Otherwise a short press can begin and end between 30 Hz game polls.
 
-        output->buttons |= self->keyboardButtons.load() | self->keyboardPressed.exchange(0);
+        const uint32_t keyboard = self->keyboardButtons.load() | self->keyboardPressed.exchange(0);
+        output->buttons |= keyboard;
 
         const auto axis = [held](uint32_t negative, uint32_t positive, uint8_t old) {
 
@@ -805,9 +809,14 @@ struct App : ApplicationT<App> {
 
         output->right_x = axis(64,128,output->right_x); output->right_y = axis(16,32,output->right_y);
 
+        // Physical trigger bits are threshold flags, not digital full-pressure requests.
+#ifdef XSTATION_DETROIT_STANDALONE
+        if (keyboard & 0x100) output->l2 = 255;
+        if (keyboard & 0x200) output->r2 = 255;
+#else
         if (output->buttons & 0x100) output->l2 = 255;
-
         if (output->buttons & 0x200) output->r2 = 255;
+#endif
 
     }
 
@@ -1145,6 +1154,12 @@ struct App : ApplicationT<App> {
         timer=DispatcherTimer(); timer.Interval(std::chrono::milliseconds(50));
 
         timer.Tick([this](const auto&,const auto&){ Tick(); }); timer.Start();
+#ifdef XSTATION_DETROIT_STANDALONE
+        PollController();
+        inputTimer=DispatcherTimer(); inputTimer.Interval(std::chrono::milliseconds(8));
+        inputTimer.Tick([this](const auto&,const auto&){ if(!closed) PollController(); });
+        inputTimer.Start();
+#endif
 
         std::ifstream startup(localPath+L"\\startup-mode.txt");
 
@@ -1262,7 +1277,9 @@ struct App : ApplicationT<App> {
                 Application::Current().Exit();return;
             }
         }
+#ifndef XSTATION_DETROIT_STANDALONE
         PollController();
+#endif
 
         const auto now=GetTickCount64(), usage=Windows::System::MemoryManager::AppMemoryUsage(), limit=Windows::System::MemoryManager::AppMemoryUsageLimit();
 

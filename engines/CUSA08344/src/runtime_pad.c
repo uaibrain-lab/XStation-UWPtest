@@ -636,6 +636,7 @@ typedef struct {
 } DetroitMotion;
 static DetroitMotion detroit_motion={.q={0,0,0,1}};
 static int detroit_motion_enabled=1;
+static int hold_after_capture;
 static void detroit_motion_reset(void) {
     memset(&detroit_motion,0,sizeof(detroit_motion));
     detroit_motion.q[3]=1.f;
@@ -723,7 +724,8 @@ static void sample_host(PadData *d) {
         d->right_x=uwp.right_x; d->right_y=uwp.right_y;
         d->l2=uwp.l2; d->r2=uwp.r2;
         d->connected=uwp.connected;
-        if (bbgpu_overlay_captures_input()) { detroit_motion_reset(); return; }
+        /* Leave raw controls available to the capture/release gate. */
+        if (bbgpu_overlay_captures_input() || hold_after_capture) { detroit_motion_reset(); return; }
         detroit_uwp_motion(d);
         return;
     }
@@ -1002,9 +1004,22 @@ static void replay_sample(PadData *d) {
     d->left_x=s->axes[0]; d->left_y=s->axes[1]; d->right_x=s->axes[2]; d->right_y=s->axes[3];
     d->l2=s->l2; d->r2=s->r2;
 }
-/* After the menu or the text dialog closes, buttons still held (the Cross that accepted a
- * name) stay hidden until released: the game would take them as a new press. */
-static int hold_after_capture;
+/* Hide every consumed control (including analog axes and virtual touch) until
+ * the player returns to neutral. A gesture must not resume across a capture. */
+static void neutral_controls(PadData *d) {
+    d->buttons=0;d->left_x=d->left_y=d->right_x=d->right_y=128;
+    d->l2=d->r2=0;d->touch_count=0;d->touch_held_time=0;
+    memset(d->touches,0,sizeof(d->touches));
+    memset(d->orientation,0,sizeof(d->orientation));d->orientation[3]=1.f;
+    memset(d->angular_velocity,0,sizeof(d->angular_velocity));
+    memset(d->acceleration,0,sizeof(d->acceleration));
+    if(detroit_motion_enabled&&d->connected)d->acceleration[2]=1.f;
+}
+static int controls_active(const PadData *d) {
+    return d->buttons || d->touch_count || d->l2>15 || d->r2>15 ||
+        abs((int)d->left_x-128)>20 || abs((int)d->left_y-128)>20 ||
+        abs((int)d->right_x-128)>20 || abs((int)d->right_y-128)>20;
+}
 /* Touches as the DualShock 4 reports them: every finger that goes down gets a new id (1..127, kept
  * while it stays down) and the time since the first one went down. With id 0 and no hold time
  * the game ignores touchpad presses: no gesture menu from the touchpad, Back or a key. */
@@ -1023,7 +1038,11 @@ static void touch_ids(PadData *d) {
 static void sample(PadData *d) {
     reload_config_if_requested();
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) { hold_after_capture=1; return; }
+    if (bbgpu_overlay_captures_input() || hold_after_capture || !d->connected) {
+        const int captured=bbgpu_overlay_captures_input();
+        hold_after_capture=captured || (d->connected && controls_active(d));
+        detroit_motion_reset();neutral_controls(d);touch_ids(d);return;
+    }
     record_sample(d);
     read_inject();
     replay_sample(d);
@@ -1035,10 +1054,7 @@ static void sample(PadData *d) {
     uint8_t *axes[4]={&d->left_x,&d->left_y,&d->right_x,&d->right_y};
     for (int i=0;i<4;++i) if (injected.stick[i]>=0) *axes[i]=(uint8_t)injected.stick[i];
     touch_ids(d);
-    if (hold_after_capture) {
-        if (d->buttons) d->buttons=0;
-        else hold_after_capture=0;
-    }
+
 }
 
 /* The hardware produces reports independently of API queries. In particular,
@@ -1065,7 +1081,7 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
     if (index) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
     int already=opened; opened=1;
-    if (!already) { detroit_motion_reset(); detroit_motion_enabled=1; latest_report_valid=0; }
+    if (!already) { detroit_motion_reset(); detroit_motion_enabled=1; hold_after_capture=0; latest_report_valid=0; }
     if (!keyboard_watch_installed)
         keyboard_watch_installed=SDL_AddEventWatch(keyboard_event_watch,NULL);
     pthread_mutex_unlock(&lock);
@@ -1082,7 +1098,7 @@ static ABI int32_t pad_get_handle(int32_t user, int32_t type, int32_t index) {
 static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     pthread_mutex_lock(&lock);
-    opened=0; detroit_motion_reset(); latest_report_valid=0;
+    opened=0; detroit_motion_reset(); hold_after_capture=0; latest_report_valid=0;
     pthread_mutex_unlock(&lock); return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
