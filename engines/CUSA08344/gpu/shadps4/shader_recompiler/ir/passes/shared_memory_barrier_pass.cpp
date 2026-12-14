@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <unordered_set>
+#include <vector>
 #include "shader_recompiler/ir/breadth_first_search.h"
 #include "shader_recompiler/ir/passes/workgroup_divergence.h"
 #include "shader_recompiler/ir/ir_emitter.h"
@@ -83,15 +84,29 @@ static void EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
 // Mark such loops so their shared-memory synchronization can be deferred to the merge block.
 static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list) {
     NodeSet divergent_loops;
+    std::vector<bool> conditional_scopes;
+    size_t divergent_depth = 0;
     for (const IR::AbstractSyntaxNode& node : syntax_list) {
         switch (node.type) {
+        case IR::AbstractSyntaxNode::Type::If: {
+            const bool divergent = IsWorkgroupDivergent(node.data.if_node.cond);
+            conditional_scopes.push_back(divergent);
+            divergent_depth += divergent;
+            break;
+        }
+        case IR::AbstractSyntaxNode::Type::EndIf:
+            ASSERT(!conditional_scopes.empty());
+            divergent_depth -= conditional_scopes.back();
+            conditional_scopes.pop_back();
+            break;
         case IR::AbstractSyntaxNode::Type::Repeat:
             if (IsWorkgroupDivergent(node.data.repeat.cond)) {
                 divergent_loops.emplace(node.data.repeat.merge);
             }
             break;
         case IR::AbstractSyntaxNode::Type::Break:
-            if (IsWorkgroupDivergent(node.data.break_node.cond)) {
+            // A uniform break inside a divergent branch is not a uniform exit.
+            if (divergent_depth != 0 || IsWorkgroupDivergent(node.data.break_node.cond)) {
                 divergent_loops.emplace(node.data.break_node.merge);
             }
             break;

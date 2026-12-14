@@ -93,3 +93,64 @@ int main(){
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-I',str(p),'-I',str(gpu),str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
 print('PASS: lane/local/global index divergence, uniform workgroup IDs, atomic/WriteLane divergence and both pass guards')
+
+
+def test_loop_exit(source):
+    start = source.index('static NodeSet FindDivergentLoops(')
+    end = source.index('static constexpr u32 GcnSubgroupSize', start) if 'static constexpr u32 GcnSubgroupSize' in source else len(source)
+    helper = source[start:end]
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        c = p / 'loop.cpp'
+        exe = p / 'loop'
+        c.write_text(r'''
+#include <cassert>
+#include <cstddef>
+#include <unordered_set>
+#include <vector>
+#define ASSERT(x) assert(x)
+namespace IR {
+struct Block {};
+struct AbstractSyntaxNode {
+    enum class Type {Block, If, EndIf, Loop, Repeat, Break};
+    struct Data {
+        struct {bool cond;} if_node;
+        struct {bool cond; Block* merge;} repeat, break_node;
+    } data{};
+    Type type{};
+};
+using AbstractSyntaxList = std::vector<AbstractSyntaxNode>;
+}
+using NodeSet = std::unordered_set<const IR::Block*>;
+static bool IsWorkgroupDivergent(bool cond) {return cond;}
+''' + helper + r'''
+using Type = IR::AbstractSyntaxNode::Type;
+static IR::AbstractSyntaxNode node(Type type, bool divergent = false, IR::Block* merge = nullptr) {
+    IR::AbstractSyntaxNode n{};
+    n.type = type;
+    n.data.if_node.cond = divergent;
+    n.data.repeat = {divergent, merge};
+    n.data.break_node = {divergent, merge};
+    return n;
+}
+int main() {
+    IR::Block a, b;
+    auto i = [](bool d){return node(Type::If, d);};
+    const auto end = node(Type::EndIf);
+    auto br = [](IR::Block* target, bool d = false){return node(Type::Break, d, target);};
+    auto rep = [](IR::Block* target, bool d = false){return node(Type::Repeat, d, target);};
+    assert(FindDivergentLoops({node(Type::Loop), i(true), br(&a), end, rep(&a)}).count(&a));
+    assert(FindDivergentLoops({node(Type::Loop), i(false), br(&a), end, rep(&a)}).empty());
+    assert(FindDivergentLoops({node(Type::Loop), i(true), i(false), br(&a), end, end, rep(&a)}).count(&a));
+    assert(FindDivergentLoops({node(Type::Loop), i(true), end, br(&a), rep(&a)}).empty());
+    assert(FindDivergentLoops({node(Type::Loop), br(&a, true), rep(&a)}).count(&a));
+    assert(FindDivergentLoops({node(Type::Loop), rep(&a, true)}).count(&a));
+    const auto nested = FindDivergentLoops({node(Type::Loop), node(Type::Loop), i(true), br(&b), end, rep(&b), br(&a), rep(&a)});
+    assert(nested.count(&b) && !nested.count(&a));
+}
+''')
+        subprocess.run([os.environ.get('CXX','c++'), '-std=c++17', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    print('PASS: LDS divergent loop exits under enclosing if, uniform exits and nested targets')
+
+test_loop_exit(lds)
