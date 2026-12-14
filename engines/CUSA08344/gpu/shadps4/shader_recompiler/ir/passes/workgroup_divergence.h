@@ -33,6 +33,9 @@ inline bool IsWorkgroupDivergent(const IR::U1& condition) {
                 return true;
             }
             switch (opcode) {
+            // Memtime reads a subgroup-scope clock when the device supports it.
+            // Different physical subgroups may observe different timestamps.
+            case IR::Opcode::Memtime:
             case IR::Opcode::LaneId:
             case IR::Opcode::Ballot:
             case IR::Opcode::GroupAny:

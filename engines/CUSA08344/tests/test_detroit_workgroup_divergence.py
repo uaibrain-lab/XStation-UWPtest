@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <vector>
 namespace Shader::IR {
 enum class Attribute {GlobalInvocationId,LocalInvocationId,LocalInvocationIndex,SubgroupLtMask,WorkgroupId,WorkgroupIndex};
-enum class Opcode {LaneId,GetAttributeU32,Other,Phi,Ballot,GroupAny,ReadFirstLane,ReadLane,WaveMaxU32,InverseBallot,WriteLane,SharedAtomicIAdd32,SharedAtomicIAdd64,SharedAtomicCmpSwap64,BufferAtomicIAdd32,BufferAtomicIAdd64,BufferAtomicFCmpSwap32,ImageAtomicIAdd32,ImageAtomicSMin32,ImageAtomicCmpSwap32};
+enum class Opcode {Memtime,LaneId,GetAttributeU32,Other,Phi,Ballot,GroupAny,ReadFirstLane,ReadLane,WaveMaxU32,InverseBallot,WriteLane,SharedAtomicIAdd32,SharedAtomicIAdd64,SharedAtomicCmpSwap64,BufferAtomicIAdd32,BufferAtomicIAdd64,BufferAtomicFCmpSwap32,ImageAtomicIAdd32,ImageAtomicSMin32,ImageAtomicCmpSwap32};
 struct Inst {
     Opcode op; Attribute attr{}; const Inst* child{};
     Opcode GetOpcode() const{return op;}
