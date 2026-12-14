@@ -34,11 +34,24 @@ static void EmitBarrierInBlock(IR::Block* block) {
         None,
         BarrierOnWrite,
         BarrierOnRead,
+        BarrierOnAccess,
     };
     BarrierAction action{};
     for (IR::Inst& inst : block->Instructions()) {
+        const auto opcode = inst.GetOpcode();
+        // LDS atomics read the old value and write the new one. Treat them as
+        // both kinds of access, not just stores, across physical subgroups.
+        if (opcode >= IR::Opcode::SharedAtomicIAdd32 &&
+            opcode <= IR::Opcode::SharedAtomicCmpSwap64 && !inst.Flags<bool>()) {
+            if (action != BarrierAction::None) {
+                IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+                ir.Barrier();
+            }
+            action = BarrierAction::BarrierOnAccess;
+            continue;
+        }
         if (IsLoadShared(inst)) {
-            if (action == BarrierAction::BarrierOnRead) {
+            if (action == BarrierAction::BarrierOnRead || action == BarrierAction::BarrierOnAccess) {
                 IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
                 ir.Barrier();
             }
@@ -46,7 +59,7 @@ static void EmitBarrierInBlock(IR::Block* block) {
             continue;
         }
         if (IsWriteShared(inst)) {
-            if (action == BarrierAction::BarrierOnWrite) {
+            if (action == BarrierAction::BarrierOnWrite || action == BarrierAction::BarrierOnAccess) {
                 IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
                 ir.Barrier();
             }

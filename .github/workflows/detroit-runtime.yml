@@ -55,6 +55,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_clock_divergence.py
       - name: Detroit LDS partial return regression
         run: python3 engines/CUSA08344/tests/test_detroit_lds_partial_returns.py
+      - name: Detroit LDS atomic hazards
+        run: python3 engines/CUSA08344/tests/test_detroit_lds_atomic_hazards.py
       - name: Detroit ReadLane optimization regression
         run: python3 engines/CUSA08344/tests/test_detroit_readlane.py
       - name: Detroit native ReadLane SPIR-V regression
