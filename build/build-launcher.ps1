@@ -3,11 +3,13 @@ param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [string]$CMakePath,
     [string]$BuildDirectory,
-    [string]$RuntimeStage
+    [string]$RuntimeStage,
+    [switch]$DetroitStandalone
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $BuildDirectory) { $BuildDirectory = Join-Path $root 'out\build' }
+if ($DetroitStandalone -and -not $PkgKeysDirectory) { throw 'Supply an existing local host header directory; standalone does not generate it.' }
 if (-not $PkgKeysDirectory) {
     $PkgKeysDirectory = Join-Path $root 'out\local-inputs'
     & (Join-Path $PSScriptRoot 'prepare-pkg-header.ps1') -OutputDirectory $PkgKeysDirectory
@@ -27,7 +29,7 @@ if (-not $CMakePath) {
     }
 }
 if (-not $CMakePath -or -not (Test-Path -LiteralPath $CMakePath)) { throw 'Install CMake or supply -CMakePath.' }
-& $CMakePath -S (Join-Path $root 'source') -B $BuildDirectory -G 'Visual Studio 17 2022' -A x64 '-DCMAKE_SYSTEM_NAME=WindowsStore' '-DCMAKE_SYSTEM_VERSION=10.0' "-DXSTATION_PKG_KEYS_DIR=$keys" "-DXSTATION_RUNTIME_STAGE=$RuntimeStage"
+& $CMakePath -S (Join-Path $root 'source') -B $BuildDirectory -G 'Visual Studio 17 2022' -A x64 '-DCMAKE_SYSTEM_NAME=WindowsStore' '-DCMAKE_SYSTEM_VERSION=10.0' "-DXSTATION_PKG_KEYS_DIR=$keys" "-DXSTATION_RUNTIME_STAGE=$RuntimeStage" "-DXSTATION_DETROIT_STANDALONE=$(if ($DetroitStandalone) { 'ON' } else { 'OFF' })"
 if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed.' }
 & $CMakePath --build $BuildDirectory --config $Configuration --parallel
 if ($LASTEXITCODE -ne 0) { throw 'XStation build failed.' }

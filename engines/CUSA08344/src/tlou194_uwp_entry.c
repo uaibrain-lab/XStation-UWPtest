@@ -107,6 +107,12 @@ __declspec(dllexport) int __cdecl tlou_uwp_run_game(const char*local,const char*
  if(InterlockedCompareExchange(&started,1,0))return 170;
  char output[32768],error[32768],icd[32768],boot[32768],content[32768],game[32768],user[32768],config[32768];
  if(!path(output,sizeof(output),local,"tlou-stdout.log")||!path(error,sizeof(error),local,"tlou-stderr.log")||!path(icd,sizeof(icd),packaged,"dzn_icd.x86_64.json")||!path(boot,sizeof(boot),packaged,"GameBoot\\boot-linked.bin")||!path(content,sizeof(content),packaged,"GameBoot\\content.bin")||!path(game,sizeof(game),packaged,"GameData")||!path(user,sizeof(user),local,"tlou-bb194-user")||!path(config,sizeof(config),local,"bbport.ini"))return 87;
+ /* Standalone host creates the ICD in its own writable LocalState. */
+ {char standalone[2]={0};
+  if(GetEnvironmentVariableA("BB_DETROIT_LOCAL_ICD",standalone,sizeof(standalone))==1&&standalone[0]=='1'){
+   if(!path(icd,sizeof(icd),local,"dzn_icd.x86_64.json"))return 87;
+   DWORD attrs=GetFileAttributesA(icd);if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&FILE_ATTRIBUTE_DIRECTORY))return 2;
+  }}
  if(!freopen(output,"w",stdout)||!freopen(error,"w",stderr))return 5;
  /* God of War port (2026-11-04): stdout buffered (64 KiB), flushed every 500 ms by stdout_flush194;
     unbuffered, every printf was a WriteFile on the calling thread: ~4% of the Xbox GPU command

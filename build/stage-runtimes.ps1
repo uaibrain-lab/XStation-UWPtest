@@ -1,11 +1,12 @@
 param(
     [Parameter(Mandatory = $true)][string]$MsysRoot,
     [string[]]$Titles = @('CUSA00552','CUSA00900','CUSA02343','CUSA07408','CUSA08344'),
-    [string]$BloodbornePatchFile
+    [string]$BloodbornePatchFile,
+    [string]$StageDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$stage = Join-Path $root 'out\runtime-stage'
+$stage = if ($StageDirectory) { $StageDirectory } else { Join-Path $root 'out\runtime-stage' }
 $bin = Join-Path (Resolve-Path -LiteralPath $MsysRoot).Path 'clang64\bin'
 $reader = Join-Path $bin 'llvm-readobj.exe'
 if (-not (Test-Path -LiteralPath $reader)) { throw 'Install the CLANG64 LLVM tools.' }

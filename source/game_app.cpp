@@ -1056,7 +1056,11 @@ struct App : ApplicationT<App> {
 
         };
 
+#ifdef XSTATION_DETROIT_STANDALONE
+        text(L"Detroit: Become Human",32);
+#else
         text(L"XStation",32);
+#endif
 
         status=text(L"Ready",22);
 
@@ -1075,7 +1079,11 @@ struct App : ApplicationT<App> {
 
         startButton.IsEnabled(available && phase!=3);
 
+#ifdef XSTATION_DETROIT_STANDALONE
+        if (!available) text(L"Place your compatible prepared game in LocalState\\Games\\CUSA08344 and reopen the app.",16);
+#else
         if (!available) text(L"This game has no prepared image.",16);
+#endif
 
         info.Children().Append(startButton);
 
@@ -1209,7 +1217,9 @@ struct App : ApplicationT<App> {
             const bool held=pads.Size()&&(static_cast<uint32_t>(pads.GetAt(0).GetCurrentReading().Buttons)&both)==both;
             if(!held) heldSince=0;
             else if(!heldSince) heldSince=tick;
+#ifndef XSTATION_DETROIT_STANDALONE
             else if(tick-heldSince>=3000){ Log("xstation_return_to_dashboard=true"); heldSince=0; ReturnToDashboard(); return; }
+#endif
             if(tick-lastStats>=60000){ lastStats=tick; WriteStats(); }
             // Two seconds into the game, so this handler comes after the runtime's crash trace.
             static ULONGLONG gameSince=0,devCrashAt=0;
@@ -1325,6 +1335,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         const unsigned usbSlots=XStationUsbFilesInstall();
         // XStation: LocalState\play.txt names the game to run; it is removed first, so a crash in
         // the game returns to the dashboard at the next launch.
+#ifdef XSTATION_DETROIT_STANDALONE
+        titleId=L"CUSA08344";
+#else
         std::wifstream request(root+L"\\play.txt");
         std::getline(request,titleId);
         request.close();
@@ -1337,6 +1350,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             RunXStationDashboard(root,installed);
             return 0;
         }
+#endif
         CreateDirectoryW((root+L"\\Titles").c_str(),nullptr);
         localPath=root+L"\\Titles\\"+titleId;
         CreateDirectoryW(localPath.c_str(),nullptr);
@@ -1347,8 +1361,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         CloseEarlierProcesses(root);
         // 2026-11-17 (other regions): a game prepared with another title's engine (its image matched) runs with it;
         // its saves and settings stay in Titles\<its own id>.
+#ifdef XSTATION_DETROIT_STANDALONE
+        const std::wstring engineId=L"CUSA08344";
+#else
         GameEnginesConfigure(root);
         const std::wstring engineId=GameEngineId(titleId);
+#endif
         enginePath=L"Engines\\"+engineId;
         if(engineId!=titleId) Log("engine_alias="+to_string(engineId));
         bbEngine=GetFileAttributesW((installed+L"\\"+enginePath+L"\\bb-uwp-runtime.dll").c_str())!=INVALID_FILE_ATTRIBUTES;
@@ -1370,6 +1388,20 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
                 break;
             }
         }
+#ifdef XSTATION_DETROIT_STANDALONE
+        if(!mountedGame) gameFolder=root+L"\\Games\\CUSA08344";
+        // Keep driver metadata in LocalState, never modify the supplied game folder.
+        {
+            std::string dll=to_string(installed+L"\\"+enginePath+L"\\vulkan_dzn.dll"),json;
+            for(const char c:dll){ if(c=='\\') json+="\\\\"; else if(c=='\"') json+="\\\""; else json+=c; }
+            std::ofstream icd(localPath+L"\\dzn_icd.x86_64.json",std::ios::trunc);
+            icd<<"{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {\n    \"library_path\": \""<<json<<"\",\n    \"api_version\": \"1.1.354\"\n  }\n}\n";
+            icd.close();
+            if(!icd || !SetEnvironmentVariableW(L"BB_DETROIT_LOCAL_ICD",L"1")){
+                Log("detroit_local_icd_failed=true"); loadError=ERROR_WRITE_FAULT; phase=3;
+            }
+        }
+#else
         if(mountedGame || GetFileAttributesW((gameFolder+L"\\"+bootName).c_str())==INVALID_FILE_ATTRIBUTES){
             if(!mountedGame){
                 gameFolder=L"D:\\DevelopmentFiles\\XStation\\Games\\"+titleId;
@@ -1382,6 +1414,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             std::ofstream icd(gameFolder+L"\\dzn_icd.x86_64.json",std::ios::trunc);
             icd<<"{\n  \"file_format_version\": \"1.0.0\",\n  \"ICD\": {\n    \"library_path\": \""<<json<<"\",\n    \"api_version\": \"1.1.354\"\n  }\n}\n";
         }
+#endif
         // 2026-11-14: shader packs made at prepare time sit in the game's folder (internal or USB); a bb-env.txt
         // BB_SHADER_PREBUILD line, applied later by the engine, still wins.
         if(GetFileAttributesW((gameFolder+L"\\shader-packs\\areas.txt").c_str())!=INVALID_FILE_ATTRIBUTES){
@@ -1437,7 +1470,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         }
         statsBegan=GetTickCount64();
         WriteStats();
-        Log("host_entry=true; xstation_title="+to_string(titleId)+"; game_folder="+to_string(gameFolder)+(mountedGame?"; mounted=usb":"")+"; usb_fallback_slots="+std::to_string(usbSlots)); InitializeRuntime();
+        Log("host_entry=true; xstation_title="+to_string(titleId)+"; game_folder="+to_string(gameFolder)+(mountedGame?"; mounted=usb":"")+"; usb_fallback_slots="+std::to_string(usbSlots)); if(phase!=3) InitializeRuntime();
         Application::Start([](const auto&){ make<App>(); });
         return 0;
     } catch (const hresult_error& error) { Log("startup_error="+std::to_string(error.code().value)+"; "+to_string(error.message())); return error.code().value; }

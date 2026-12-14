@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: detroit-runtime-${{ github.ref }}
+  group: detroit-runtime-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 jobs:
   audio3d-queue:
@@ -23,6 +23,7 @@ jobs:
       - name: Audio3d PCM queue regression
         run: python3 engines/CUSA08344/tests/test_audio3d.py
   runtime:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
