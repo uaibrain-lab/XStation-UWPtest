@@ -143,6 +143,8 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return IMAGE_ATOMIC(AtomicOp::CmpSwap, inst);
     case Opcode::IMAGE_ATOMIC_ADD:
         return IMAGE_ATOMIC(AtomicOp::Add, inst);
+    case Opcode::IMAGE_ATOMIC_SUB:
+        return IMAGE_ATOMIC(AtomicOp::Sub, inst);
     case Opcode::IMAGE_ATOMIC_SMIN:
         return IMAGE_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::IMAGE_ATOMIC_UMIN:
@@ -167,6 +169,7 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return IMAGE_ATOMIC(AtomicOp::Dec, inst);
 
     case Opcode::IMAGE_SAMPLE:
+    case Opcode::IMAGE_SAMPLE_C_D:
     case Opcode::IMAGE_SAMPLE_D:
     case Opcode::IMAGE_SAMPLE_L:
     case Opcode::IMAGE_SAMPLE_B:
@@ -176,6 +179,7 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE_C_B:
     case Opcode::IMAGE_SAMPLE_C_LZ:
     case Opcode::IMAGE_SAMPLE_O:
+    case Opcode::IMAGE_SAMPLE_C_D_O:
     case Opcode::IMAGE_SAMPLE_D_O:
     case Opcode::IMAGE_SAMPLE_L_O:
     case Opcode::IMAGE_SAMPLE_B_O:
@@ -577,6 +581,9 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
         case AtomicOp::Add:
             return ir.ImageAtomicIAdd(handle, body, value, info);
+        case AtomicOp::Sub:
+            // Integer atomics operate modulo 2^32: adding -value is subtraction.
+            return ir.ImageAtomicIAdd(handle, body, ir.INeg(IR::U32{value}), info);
         case AtomicOp::Smin:
             return ir.ImageAtomicIMin(handle, body, value, true, info);
         case AtomicOp::Umin:

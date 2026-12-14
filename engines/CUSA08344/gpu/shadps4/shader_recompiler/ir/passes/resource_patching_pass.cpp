@@ -824,7 +824,7 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         }
         if (inst_info.has_derivatives) {
             return ir.ImageGradient(handle, coords, derivatives_dx, derivatives_dy, offset,
-                                    lod_clamp, inst_info);
+                                    lod_clamp, inst_info, dref);
         }
         if (inst_info.is_depth) {
             if (explicit_lod) {

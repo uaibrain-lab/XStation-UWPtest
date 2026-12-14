@@ -2167,9 +2167,14 @@ Value IREmitter::ImageQueryLod(const Value& handle, const Value& coords, Texture
 
 Value IREmitter::ImageGradient(const Value& handle, const Value& coords,
                                const Value& derivatives_dx, const Value& derivatives_dy,
-                               const Value& offset, const F32& lod_clamp, TextureInstInfo info) {
+                               const Value& offset, const F32& lod_clamp, TextureInstInfo info,
+                               const F32& dref) {
+    // Keep the six-operand IR limit. Pair the optional LOD clamp and depth
+    // reference without dropping either value during resource patching.
+    const Value extra = CompositeConstruct(lod_clamp.IsEmpty() ? Imm32(0.f) : lod_clamp,
+                                           dref.IsEmpty() ? Imm32(0.f) : dref);
     return Inst(Opcode::ImageGradient, Flags{info}, handle, coords, derivatives_dx, derivatives_dy,
-                offset, lod_clamp);
+                offset, extra);
 }
 
 Value IREmitter::ImageRead(const Value& handle, const Value& coords, const U32& lod,

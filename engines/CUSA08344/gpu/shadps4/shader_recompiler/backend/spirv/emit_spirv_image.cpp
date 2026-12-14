@@ -293,18 +293,26 @@ Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
 }
 
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
-                     Id derivatives_dy, const IR::Value& offset, const IR::Value& lod_clamp) {
+                     Id derivatives_dy, const IR::Value& offset, Id extra) {
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
-    const Id result_type = texture.data_types->Get(4);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
     ImageOperands operands;
     operands.AddDerivatives(ctx, derivatives_dx, derivatives_dy);
     operands.AddOffset(ctx, offset);
-    const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, coords,
-                                                   operands.mask, operands.operands);
+    const auto info = inst->Flags<IR::TextureInstInfo>();
+    if (info.is_depth) {
+        const Id dref = ctx.OpCompositeExtract(ctx.F32[1], extra, 1u);
+        const Id sample = ctx.OpImageSampleDrefExplicitLod(
+            texture.data_types->Get(1), sampled_image, coords, dref, operands.mask, operands.operands);
+        const Id typed = texture.is_integer ? ctx.OpBitcast(ctx.F32[1], sample) : sample;
+        return ctx.OpCompositeConstruct(ctx.F32[4], typed, ctx.f32_zero_value,
+                                        ctx.f32_zero_value, ctx.f32_zero_value);
+    }
+    const Id sample = ctx.OpImageSampleExplicitLod(texture.data_types->Get(4), sampled_image,
+                                                   coords, operands.mask, operands.operands);
     return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
 }
 
