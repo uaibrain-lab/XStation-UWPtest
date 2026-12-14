@@ -10,6 +10,7 @@
 #include <errno.h>
 #include "uwp_host.h"
 #include "runtime_guarded_image.h"
+#include "runtime_log_rotation.h"
 int bb_uwp_runtime_main(int,char**);
 void schedule_gpu_trace194(const char*);
 void register_gpu_thread194(const char*);
@@ -113,7 +114,9 @@ __declspec(dllexport) int __cdecl tlou_uwp_run_game(const char*local,const char*
    if(!path(icd,sizeof(icd),local,"dzn_icd.x86_64.json"))return 87;
    DWORD attrs=GetFileAttributesA(icd);if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&FILE_ATTRIBUTE_DIRECTORY))return 2;
   }}
- if(!freopen(output,"w",stdout)||!freopen(error,"w",stderr))return 5;
+ const int output_rotated=rotate_boot_log194(output),error_rotated=rotate_boot_log194(error);
+ if(!freopen(output,"a",stdout)||!freopen(error,"a",stderr))return 5;
+ if(!output_rotated||!error_rotated)fprintf(stderr,"Detroit: log rotation incomplete; preserving existing output\n");
  /* God of War port (2026-11-04): stdout buffered (64 KiB), flushed every 500 ms by stdout_flush194;
     unbuffered, every printf was a WriteFile on the calling thread: ~4% of the Xbox GPU command
     thread (boot87). stderr (fault reports) stays unbuffered. BB_STDOUT_UNBUFFERED=1: as before. */
@@ -121,8 +124,9 @@ __declspec(dllexport) int __cdecl tlou_uwp_run_game(const char*local,const char*
   if(unbuffered&&unbuffered[0]=='1')setvbuf(stdout,NULL,_IONBF,0);
   else{setvbuf(stdout,NULL,_IOFBF,1<<16);HANDLE f=CreateThread(NULL,0,stdout_flush194,NULL,0,NULL);if(f)CloseHandle(f);}}
  setvbuf(stderr,NULL,_IONBF,0);
- char fatalpath[32768];path(fatalpath,sizeof(fatalpath),local,"native-runtime-crash194.log");
- fatal194=CreateFileA(fatalpath,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+ char fatalpath[32768];if(!path(fatalpath,sizeof(fatalpath),local,"native-runtime-crash194.log"))return 87;
+ if(!rotate_boot_log194(fatalpath))fprintf(stderr,"Detroit: crash log rotation incomplete; preserving previous trace\n");
+ fatal194=CreateFileA(fatalpath,FILE_APPEND_DATA,FILE_SHARE_READ,NULL,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
  void* fatalcookie=AddVectoredExceptionHandler(0,fatal_trace194);
  printf("TLOU194: native crash trace installed=%d; handle=%p\n",fatalcookie!=NULL,fatal194);
 

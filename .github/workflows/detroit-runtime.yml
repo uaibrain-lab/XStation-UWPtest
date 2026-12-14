@@ -33,6 +33,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_savedata.py
       - name: Detroit deferred quit save regression
         run: python3 engines/CUSA08344/tests/test_detroit_quit_savedata.py
+      - name: Detroit boot log retention regression
+        run: python3 engines/CUSA08344/tests/test_detroit_log_rotation.py
       - name: Detroit save metadata regression
         run: python3 engines/CUSA08344/tests/test_detroit_save_metadata.py
       - name: Detroit controller rumble regression
