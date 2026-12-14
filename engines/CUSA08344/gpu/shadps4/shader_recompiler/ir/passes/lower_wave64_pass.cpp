@@ -178,11 +178,20 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 case IR::Opcode::GetAttributeU32:
                     lowered |= lowered_ballots.contains(inst);
                     break;
+                case IR::Opcode::SelectU32:
+                case IR::Opcode::SelectU64:
+                    // The condition selects a mask; it is not part of the mask.
+                    stack.push_back(inst->Arg(1));
+                    stack.push_back(inst->Arg(2));
+                    break;
+                case IR::Opcode::BitwiseAnd32:
+                case IR::Opcode::BitwiseOr32:
+                case IR::Opcode::BitwiseXor32:
+                case IR::Opcode::BitwiseNot32:
                 case IR::Opcode::BitwiseAnd64:
                 case IR::Opcode::BitwiseOr64:
                 case IR::Opcode::BitwiseXor64:
                 case IR::Opcode::BitwiseNot64:
-                case IR::Opcode::SelectU64:
                 case IR::Opcode::PackUint2x32:
                 case IR::Opcode::UnpackUint2x32:
                 case IR::Opcode::CompositeConstructU32x2:

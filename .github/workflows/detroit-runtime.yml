@@ -59,6 +59,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_native_readlane.py
       - name: Detroit dynamic Wave64 lane regression
         run: python3 engines/CUSA08344/tests/test_detroit_dynamic_wave64.py
+      - name: Detroit Wave64 split-word mask provenance
+        run: python3 engines/CUSA08344/tests/test_detroit_mask_words.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

@@ -18,7 +18,7 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 | M0 | DET-020 P4 | Documentação coerente com o mixer e com a validação real | Descrição de áudio corrigida; validação sonora pendente |
 | M1 | DET-002 P0 | Telemetria por segundo de memória UWP, FPS, p95/p99, pipelines e staging; 3 boots e rota Chapter 1 por 15 min, frio/quente | Aberto; verificar host existente antes de implementar |
 | M1 | DET-015 P3 | Afinidade ciente da topologia, log do retorno ou falha no S/X | Aberto |
-| M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial: regressões CPU e cache v63; GPU pendente |
+| M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial: regressões CPU e cache v64; GPU pendente |
 | M2 | DET-003 P1 | Investigar c0000374; ≥50 boots sem falha ou causa raiz corrigida e documentada | Hipótese herdada de GoW, não comprovada no Detroit |
 | M2 | DET-004 P1 | Não fechar após save normal; 10 saves seguidos, jogo continua | Código corrigido, regressão CI aprovada; console pendente |
 | M2 | DET-005 P1 | Save → fechar → reabrir → continuar; matar durante escrita; suspend/resume; exportação e reinstalação documentadas | Transações e metadados testados em CPU; ciclo de vida pendente |
@@ -37,7 +37,7 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 ## Evidências já versionadas
 
 - Audio3d: ec21f855; PCM estéreo, não áudio espacial validado.
-- Divergência, wave64/LDS: 3ef3ed7, 06c47b3, 053a18a, c4778e0, 489dfc7. Cache v63; testes IR simulados não são GPU tests.
+- Divergência, wave64/LDS: 3ef3ed7, 06c47b3, 053a18a, c4778e0, 489dfc7. Cache v64; testes IR simulados não são GPU tests.
 - DET-004: [bcc3dc76](https://github.com/uaibrain-lab/XStation-UWPtest/commit/bcc3dc76bd1fbf0ef54c35d81a50d7ac843c847d), [CI 49383768711](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49383768711).
 - DET-018: [00a1291](https://github.com/uaibrain-lab/XStation-UWPtest/commit/00a12912d271e615bc626fb8538fb8b050dbf967), [CI 49384539972](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49384539972).
 - DET-019: nesta revisão, remove-se a atribuição automática de BB_NO_CREATE_CS=3eac35c9 somente no entry CUSA08344, preservando override manual; regressão de isolamento adicionada ao CI existente.
@@ -52,6 +52,8 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 - DET-009: guarda de retornos parciais no passe LDS, inclusive merges e iterações anteriores do loop; oito casos ASL simulados. Conservador: possíveis dependências de memória após saída parcial exigem validação GPU.
 
 - DET-009: ReadLane residual emite OpGroupNonUniformShuffle e declara a capacidade correspondente, evitando a restrição de índice de Broadcast. Teste C++ do emissor e coleta de capacidades aprovado; validação GPU e semântica entre waves pendentes.
+
+- DET-009: rastreamento de máscaras InverseBallot por operações bitwise de 32 bits e selects U32/U64 sem confundir o seletor com o valor. Oito casos focais C++ aprovados localmente; GPU pendente.
 
 ## Matriz de validação e coleta
 

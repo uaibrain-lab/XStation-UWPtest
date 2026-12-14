@@ -82,7 +82,8 @@ def test_mask_provenance(source):
 #include <set>
 #include <vector>
 namespace IR {
-enum class Opcode {Ballot, GetAttributeU32, BitwiseAnd64, BitwiseOr64,
+enum class Opcode {Ballot, GetAttributeU32, BitwiseAnd32, BitwiseOr32,
+    BitwiseXor32, BitwiseNot32, SelectU32, BitwiseAnd64, BitwiseOr64,
     BitwiseXor64, BitwiseNot64, SelectU64, PackUint2x32, UnpackUint2x32,
     CompositeConstructU32x2, CompositeExtractU32x2, Phi, Other};
 struct Inst;
