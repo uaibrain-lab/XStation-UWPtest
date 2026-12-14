@@ -6968,7 +6968,10 @@ static int pager_page_in(uintptr_t chunk, PagerEntry *e) {
 
     if (views<0) { const char *v=getenv("BB_PAGER_VIEWS"); views=v && v[0]=='1'; }
 
-    if (!views) return pager_page_in_private(chunk,e,began);
+    /* A group4 eviction preserves four separate 16 KiB placeholders.
+     * A single 64 KiB section view cannot replace that layout, and would
+     * also break subsequent per-piece release. Keep the private path. */
+    if (!views || e->group4) return pager_page_in_private(chunk,e,began);
 
     HANDLE own=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_READWRITE,SEC_COMMIT,PRIVATE_CHUNK,NULL,NULL,0);
 

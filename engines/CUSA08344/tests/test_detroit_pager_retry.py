@@ -79,3 +79,9 @@ with tempfile.TemporaryDirectory() as tmp:
     c.write_text(pre+helpers+body)
     subprocess.run([os.environ.get('CC','cc'),'-std=c11',str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+
+# Grouped allocations must bypass section views even when explicitly enabled.
+pagein=s[s.index('static int pager_page_in(uintptr_t chunk, PagerEntry *e) {'):]
+assert pagein.index('if (!views || e->group4) return pager_page_in_private(chunk,e,began);') < pagein.index('CreateFileMapping2(')
+assert 'for (int k=0;k<4;++k)' in helpers
+print('PASS: four-piece page-in uses the tested private allocator even with section views enabled')
