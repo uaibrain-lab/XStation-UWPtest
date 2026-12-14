@@ -16,6 +16,58 @@ std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
     return {scope, semantics};
 }
 
+// The returned value belongs to the successful compare-exchange, not a
+// speculative read made before another invocation modified the address.
+// All paths use the same pointer and the loop has a single merge/continue.
+template <typename Update>
+Id AtomicUpdateU32(EmitContext& ctx, Id pointer, Update&& update) {
+    const auto [scope, semantics] = AtomicArgs(ctx);
+    const Id header = ctx.OpLabel(), body = ctx.OpLabel();
+    const Id next = ctx.OpLabel(), merge = ctx.OpLabel();
+    ctx.OpBranch(header);
+    ctx.AddLabel(header);
+    ctx.OpLoopMerge(merge, next, spv::LoopControlMask::MaskNone);
+    ctx.OpBranch(body);
+    ctx.AddLabel(body);
+    const Id previous = ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, semantics);
+    const Id desired = update(previous);
+    const Id actual = ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope,
+        semantics, semantics, desired, previous);
+    ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], actual, previous), merge, next);
+    ctx.AddLabel(next);
+    ctx.OpBranch(header);
+    ctx.AddLabel(merge);
+    return previous;
+}
+
+Id BufferAtomicFloatMinMax(EmitContext& ctx, u32 handle, Id address, Id value, bool maximum) {
+    if (ctx.IsNullBuffer(handle)) return ctx.f32_zero_value;
+    const auto& buffer = ctx.buffers[handle];
+    if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+        address = ctx.OpIAdd(ctx.U32[1], address, offset);
+    }
+    const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
+    const Id pointer = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address);
+    const Id bits = ctx.OpBitcast(ctx.U32[1], value);
+    const Id old = AtomicUpdateU32(ctx, pointer, [&](Id previous) {
+        const Id old_f = ctx.OpBitcast(ctx.F32[1], previous);
+        const Id better = maximum ? ctx.OpFOrdGreaterThan(ctx.U1[1], value, old_f)
+                                  : ctx.OpFOrdLessThan(ctx.U1[1], value, old_f);
+        Id desired = ctx.OpSelect(ctx.U32[1], better, bits, previous);
+        // Prefer a numeric operand over NaN. For equal signed zero, min
+        // chooses negative zero and max chooses positive zero.
+        const Id zero_pair = ctx.OpLogicalAnd(ctx.U1[1],
+            ctx.OpFOrdEqual(ctx.U1[1], value, ctx.f32_zero_value),
+            ctx.OpFOrdEqual(ctx.U1[1], old_f, ctx.f32_zero_value));
+        const Id zero_bits = maximum ? ctx.OpBitwiseAnd(ctx.U32[1], previous, bits)
+                                     : ctx.OpBitwiseOr(ctx.U32[1], previous, bits);
+        desired = ctx.OpSelect(ctx.U32[1], zero_pair, zero_bits, desired);
+        desired = ctx.OpSelect(ctx.U32[1], ctx.OpIsNan(ctx.U1[1], old_f), bits, desired);
+        return ctx.OpSelect(ctx.U32[1], ctx.OpIsNan(ctx.U1[1], value), previous, desired);
+    });
+    return ctx.OpBitcast(ctx.F32[1], old);
+}
+
 Id SharedAtomicU32(EmitContext& ctx, Id offset, Id value,
                    Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     const Id shift_id{ctx.ConstU32(2U)};
@@ -284,20 +336,7 @@ Id EmitBufferAtomicFMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
                                      &Sirit::Module::OpAtomicFMin);
     }
 
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    // OpSelect requires a bool condition; produce one by comparing the sign bit to 0.
-    const auto sign_bit_set = ctx.OpINotEqual(
-        ctx.U1[1],
-        ctx.OpBitFieldUExtract(ctx.U32[1], u32_value, ctx.ConstU32(31u), ctx.ConstU32(1u)),
-        ctx.u32_zero_value);
-
-    // FIXME this needs control flow because it currently executes both atomics
-    const auto result = ctx.OpSelect(
-        ctx.F32[1], sign_bit_set,
-        EmitBitCastF32U32(ctx, EmitBufferAtomicUMax32(ctx, inst, handle, address, u32_value)),
-        EmitBitCastF32U32(ctx, EmitBufferAtomicSMin32(ctx, inst, handle, address, u32_value)));
-
-    return result;
+    return BufferAtomicFloatMinMax(ctx, handle, address, value, false);
 }
 
 Id EmitBufferAtomicSMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -322,20 +361,7 @@ Id EmitBufferAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
                                      &Sirit::Module::OpAtomicFMax);
     }
 
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    // OpSelect requires a bool condition; produce one by comparing the sign bit to 0.
-    const auto sign_bit_set = ctx.OpINotEqual(
-        ctx.U1[1],
-        ctx.OpBitFieldUExtract(ctx.U32[1], u32_value, ctx.ConstU32(31u), ctx.ConstU32(1u)),
-        ctx.u32_zero_value);
-
-    // FIXME this needs control flow because it currently executes both atomics
-    const auto result = ctx.OpSelect(
-        ctx.F32[1], sign_bit_set,
-        EmitBitCastF32U32(ctx, EmitBufferAtomicUMin32(ctx, inst, handle, address, u32_value)),
-        EmitBitCastF32U32(ctx, EmitBufferAtomicSMax32(ctx, inst, handle, address, u32_value)));
-
-    return result;
+    return BufferAtomicFloatMinMax(ctx, handle, address, value, true);
 }
 
 Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
@@ -437,14 +463,34 @@ Id EmitImageAtomicFMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
     return result;
 }
 
-Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst*, u32 handle, Id, Id) {
+static Id ImageAtomicBoundedCounter(EmitContext& ctx, u32 handle, Id coords, Id limit,
+                                    bool increment) {
     if (ctx.IsNullImage(handle)) return ctx.u32_zero_value;
-    UNREACHABLE_MSG("SPIR-V Instruction");
+    const auto& texture = ctx.images[handle & 0xFFFF];
+    const Id pointer = ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords,
+                                              ctx.u32_zero_value);
+    return AtomicUpdateU32(ctx, pointer, [&](Id previous) {
+        if (increment) {
+            // GCN: old >= limit ? 0 : old + 1 (unsigned comparison).
+            return ctx.OpSelect(ctx.U32[1],
+                ctx.OpUGreaterThanEqual(ctx.U1[1], previous, limit), ctx.u32_zero_value,
+                ctx.OpIAdd(ctx.U32[1], previous, ctx.u32_one_value));
+        }
+        // GCN: old == 0 || old > limit ? limit : old - 1.
+        const Id wrap = ctx.OpLogicalOr(ctx.U1[1],
+            ctx.OpIEqual(ctx.U1[1], previous, ctx.u32_zero_value),
+            ctx.OpUGreaterThan(ctx.U1[1], previous, limit));
+        return ctx.OpSelect(ctx.U32[1], wrap, limit,
+                            ctx.OpISub(ctx.U32[1], previous, ctx.u32_one_value));
+    });
 }
 
-Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst*, u32 handle, Id, Id) {
-    if (ctx.IsNullImage(handle)) return ctx.u32_zero_value;
-    UNREACHABLE_MSG("SPIR-V Instruction");
+Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst*, u32 handle, Id coords, Id limit) {
+    return ImageAtomicBoundedCounter(ctx, handle, coords, limit, true);
+}
+
+Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst*, u32 handle, Id coords, Id limit) {
+    return ImageAtomicBoundedCounter(ctx, handle, coords, limit, false);
 }
 
 Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {
