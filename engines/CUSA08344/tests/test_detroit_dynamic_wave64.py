@@ -192,3 +192,65 @@ int main(){
     print('PASS: Wave64 mask-only lowering without LDS, exact capacity, alignment and scratch rejection')
 
 test_scratch_budget(s)
+
+def test_uniform_blocks(source):
+    start = source.index('static std::vector<IR::Block*> FindUniformBlocks(')
+    end = source.index('void LowerWave64BallotPass(', start) if 'void LowerWave64BallotPass(' in source else len(source)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        c, exe = p / 'uniform.cpp', p / 'uniform'
+        c.write_text(r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+using u32 = uint32_t;
+#define ASSERT(x) assert(x)
+namespace IR {
+struct Block {};
+struct AbstractSyntaxNode {
+    enum class Type {Block, If, EndIf, Loop, Repeat, Break, Return, Unreachable};
+    struct Data {
+        Block* block{};
+        struct {bool cond{}; Block* merge{};} if_node, repeat;
+        struct {Block* merge{};} end_if, loop;
+    } data{};
+    Type type{};
+};
+struct Program {std::vector<AbstractSyntaxNode> syntax_list;};
+}
+static bool IsWorkgroupDivergent(bool cond) {return cond;}
+''' + source[start:end] + r'''
+using Type = IR::AbstractSyntaxNode::Type;
+static IR::AbstractSyntaxNode n(Type type, IR::Block* block = nullptr, bool divergent = false) {
+    IR::AbstractSyntaxNode node{};
+    node.type = type;
+    node.data.block = block;
+    node.data.if_node = {divergent, block};
+    node.data.repeat = {divergent, block};
+    node.data.end_if.merge = block;
+    node.data.loop.merge = block;
+    return node;
+}
+int main() {
+    IR::Block a, b, merge, inner;
+    auto check = [&](std::vector<IR::AbstractSyntaxNode> nodes, std::vector<IR::Block*> expected) {
+        assert(FindUniformBlocks({nodes}) == expected);
+    };
+    const auto first = n(Type::Block, &a), last = n(Type::Block, &b);
+    const auto ret = n(Type::Return), end = n(Type::EndIf, &merge);
+    check({first, n(Type::If,&merge,true), ret,end,last}, {&a});
+    check({first, n(Type::If,&merge,false), ret,end,last}, {&a,&b});
+    check({first, n(Type::If,&merge,true), end,last}, {&a,&b});
+    check({first, n(Type::If,&merge,true), n(Type::If,&inner,false), ret,
+           n(Type::EndIf,&inner),end,last}, {&a});
+    check({first, n(Type::Loop,&merge), ret,n(Type::Repeat,&merge),last}, {&a});
+    check({first, n(Type::Loop,&merge),n(Type::Repeat,&merge),last}, {&a,&b});
+    check({first,last,ret}, {&a,&b});
+}
+''')
+        subprocess.run([os.environ.get('CXX','c++'), '-std=c++20', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    print('PASS: Wave64 uniform blocks after conditional exits, nested scopes and loops')
+
+test_uniform_blocks(s)

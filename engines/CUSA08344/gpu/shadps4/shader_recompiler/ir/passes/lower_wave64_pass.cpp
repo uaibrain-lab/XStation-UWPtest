@@ -30,6 +30,7 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
     std::vector<ConditionalScope> conditionals;
     std::vector<const IR::Block*> loops;
     u32 divergence_depth{};
+    bool partial_exit = false;
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case Type::If: {
@@ -52,8 +53,13 @@ static std::vector<IR::Block*> FindUniformBlocks(const IR::Program& program) {
             }
             loops.pop_back();
             break;
+        case Type::Return:
+            // A partially exited workgroup cannot safely use subsequent LDS
+            // collectives. Loop iterations can also have different active lanes.
+            partial_exit |= divergence_depth != 0 || !loops.empty();
+            break;
         case Type::Block:
-            if (divergence_depth == 0 && loops.empty()) {
+            if (!partial_exit && divergence_depth == 0 && loops.empty()) {
                 blocks.push_back(node.data.block);
             }
             break;
