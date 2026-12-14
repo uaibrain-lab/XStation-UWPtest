@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <unordered_set>
 #include <vector>
@@ -62,6 +63,56 @@ static void EmitBarrierInBlock(IR::Block* block) {
 
 using NodeSet = std::unordered_set<const IR::Block*>;
 
+// Collect blocks which may execute after some invocations have returned.
+// A return in a loop can also affect earlier blocks on the next iteration.
+// This is deliberately conservative: the pass must not add collectives there.
+static NodeSet FindPartialExitBlocks(const IR::AbstractSyntaxList& syntax_list) {
+    using Type = IR::AbstractSyntaxNode::Type;
+    std::vector<bool> conditionals;
+    std::vector<size_t> loop_starts;
+    size_t divergence_depth = 0;
+    size_t first_unsafe = syntax_list.size();
+    for (size_t index = 0; index < syntax_list.size(); ++index) {
+        const auto& node = syntax_list[index];
+        switch (node.type) {
+        case Type::If: {
+            const bool divergent = IsWorkgroupDivergent(node.data.if_node.cond);
+            conditionals.push_back(divergent);
+            divergence_depth += divergent;
+            break;
+        }
+        case Type::EndIf:
+            ASSERT(!conditionals.empty());
+            divergence_depth -= conditionals.back();
+            conditionals.pop_back();
+            break;
+        case Type::Loop:
+            loop_starts.push_back(index);
+            break;
+        case Type::Repeat:
+            ASSERT(!loop_starts.empty());
+            loop_starts.pop_back();
+            break;
+        case Type::Return:
+            if (divergence_depth != 0 || !loop_starts.empty()) {
+                first_unsafe = std::min(first_unsafe,
+                    loop_starts.empty() ? index : loop_starts.front());
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    NodeSet blocks;
+    for (size_t index = first_unsafe; index < syntax_list.size(); ++index) {
+        const auto& node = syntax_list[index];
+        if (node.type == Type::Block) {
+            blocks.emplace(node.data.block);
+        }
+    }
+    return blocks;
+}
+
 static void EmitBarrierAtBlockStart(IR::Block* block) {
     auto insert_point = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
     IR::IREmitter ir{*block, insert_point};
@@ -71,10 +122,11 @@ static void EmitBarrierAtBlockStart(IR::Block* block) {
 // Inserts a barrier after divergent conditional blocks to avoid undefined
 // behavior when some threads write and others read from shared memory.
 static void EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
-                                    NodeSet& divergence_end, u32& divergence_depth) {
+                                    NodeSet& divergence_end, u32& divergence_depth,
+                                    const NodeSet& partial_exit_blocks) {
     const IR::U1 cond = data.if_node.cond;
     if (IsWorkgroupDivergent(cond)) {
-        if (divergence_depth == 0) {
+        if (divergence_depth == 0 && !partial_exit_blocks.contains(data.if_node.merge)) {
             EmitBarrierAtBlockStart(data.if_node.merge);
         }
         ++divergence_depth;
@@ -140,6 +192,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     u32 divergence_depth{};
     NodeSet divergence_end;
     const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list);
+    const NodeSet partial_exit_blocks = FindPartialExitBlocks(program.syntax_list);
     // God of War port (2026-11-03): a divergent if at depth 0 after whose merge no invocation
     // touches shared memory again (a bounds check around the whole shader: God of War's tile-list
     // builder cs 0x417fd8da, `if (tile_x < tiles_x && tile_y < tiles_y) { ... }` on a 240x135
@@ -187,7 +240,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
                 is_tail_if(index)) {
                 continue;
             }
-            EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth);
+            EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth, partial_exit_blocks);
             continue;
         }
         if (node.type == Type::Loop && divergent_loops.contains(node.data.loop.merge)) {
@@ -197,12 +250,13 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         if (node.type == Type::Repeat && divergent_loops.contains(node.data.repeat.merge)) {
             ASSERT(divergence_depth > 0);
             --divergence_depth;
-            if (divergence_depth == 0) {
+            if (divergence_depth == 0 && !partial_exit_blocks.contains(node.data.repeat.merge)) {
                 EmitBarrierAtBlockStart(node.data.repeat.merge);
             }
             continue;
         }
-        if (node.type == Type::Block && divergence_depth == 0) {
+        if (node.type == Type::Block && divergence_depth == 0 &&
+            !partial_exit_blocks.contains(node.data.block)) {
             EmitBarrierInBlock(node.data.block);
         }
     }
