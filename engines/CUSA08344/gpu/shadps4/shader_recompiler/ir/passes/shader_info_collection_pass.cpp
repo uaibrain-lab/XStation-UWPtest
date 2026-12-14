@@ -96,6 +96,8 @@ void Visit(Info& info, const IR::Inst& inst) {
         info.uses_group_shuffle = true;
         break;
     case IR::Opcode::ReadLane:
+        info.uses_group_shuffle = true;
+        [[fallthrough]];
     case IR::Opcode::ReadFirstLane:
         // bbport: see EmitReadFirstLane (helper lanes).
         if (info.sw_stage == SwStage::Fragment) {

@@ -65,7 +65,9 @@ Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask) {
 }
 
 Id EmitReadLane(EmitContext& ctx, Id value, Id lane) {
-    return ctx.OpGroupNonUniformBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
+    // Broadcast requires a constant or dynamically uniform lane in Vulkan.
+    // ReadLane may retain a dynamic index after the wave64 pass.
+    return ctx.OpGroupNonUniformShuffle(ctx.U32[1], SubgroupScope(ctx), value, lane);
 }
 
 Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane) {
