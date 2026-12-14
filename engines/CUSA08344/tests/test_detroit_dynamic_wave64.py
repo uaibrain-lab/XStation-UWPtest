@@ -139,3 +139,56 @@ int main() {
     print('PASS: native/wide/mixed mask provenance, deep graphs and cyclic Phi')
 
 test_mask_provenance(s)
+
+def test_scratch_budget(source):
+    start = source.index('    const u32 scratch_base = Common::AlignUp')
+    end = source.index('\n    for (IR::Inst* inst : worklist)', start)
+    budget = source[start:end].replace('return;', 'return false;')
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp)
+        c, exe = p / 'budget.cpp', p / 'budget'
+        c.write_text(r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+using u32=uint32_t; using u64=uint64_t;
+namespace IR {
+enum class Opcode {Ballot,ReadLane,ReadFirstLane,InverseBallot,GetAttributeU32};
+struct Inst {Opcode op; Opcode GetOpcode() const {return op;}};
+}
+namespace Common { constexpr u32 AlignUp(u32 n,size_t a){return (n+a-1)/a*a;} }
+struct Info {u32 shared_memory_scratch_size=0;};
+struct Program {Info info;};
+struct RuntimeInfo {struct {struct {u32 shared_memory_size;} cs;} hw;};
+struct Profile {u32 max_shared_memory_size;};
+#define LOG_WARNING(...) ((void)0)
+static bool run(const std::vector<IR::Inst*>& worklist, u32 num_threads,
+                RuntimeInfo runtime_info, Profile profile, Program& program) {
+''' + budget + r'''
+    return true;
+}
+int main(){
+    using O=IR::Opcode;
+    IR::Inst mask{O::InverseBallot},lt{O::GetAttributeU32},ballot{O::Ballot},
+             lane{O::ReadLane},first{O::ReadFirstLane};
+    auto check=[&](std::vector<IR::Inst*> w,u32 used,u32 cap,bool ok,u32 scratch){
+        Program p;
+        assert(run(w,64,{{{used}}},{cap},p)==ok);
+        assert(p.info.shared_memory_scratch_size==scratch);
+    };
+    check({&mask},32768,32768,true,0);
+    check({&lt},32768,32768,true,0);
+    check({&mask,&lt},32767,32768,true,0);
+    check({&ballot},32768,32768,false,0);
+    check({&lane},32512,32768,true,256);
+    check({&first},32513,32768,false,0);
+    check({&mask,&ballot},32511,32768,true,257);
+    check({&mask,&lane},32768,32768,false,0);
+}
+''')
+        subprocess.run([os.environ.get('CXX','c++'), '-std=c++20', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    print('PASS: Wave64 mask-only lowering without LDS, exact capacity, alignment and scratch rejection')
+
+test_scratch_budget(s)

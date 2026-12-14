@@ -224,16 +224,24 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
 
     const u32 scratch_base = Common::AlignUp(runtime_info.hw.cs.shared_memory_size, sizeof(u64));
-    // Each invocation owns a word. The old lowering wrote the same
-    // non-atomic shared word from all 32 invocations, which is a data race.
-    const u32 scratch_size = num_threads * sizeof(u32);
-    if (scratch_base > profile.max_shared_memory_size ||
-        scratch_size > profile.max_shared_memory_size - scratch_base) {
-        LOG_WARNING(Render_Recompiler, "Insufficient shared memory for safe wave64 lowering");
-        return;
+    // Only the cross-lane reads and ballots communicate through LDS. Mask
+    // extraction and inverse ballots are arithmetic and need no scratch.
+    const bool needs_scratch = std::ranges::any_of(worklist, [](const IR::Inst* inst) {
+        const auto op = inst->GetOpcode();
+        return op == IR::Opcode::Ballot || op == IR::Opcode::ReadLane ||
+               op == IR::Opcode::ReadFirstLane;
+    });
+    if (needs_scratch) {
+        // Each invocation owns a word, avoiding concurrent non-atomic writes.
+        const u32 scratch_size = num_threads * sizeof(u32);
+        if (scratch_base > profile.max_shared_memory_size ||
+            scratch_size > profile.max_shared_memory_size - scratch_base) {
+            LOG_WARNING(Render_Recompiler, "Insufficient shared memory for safe wave64 lowering");
+            return;
+        }
+        program.info.shared_memory_scratch_size =
+            scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
     }
-    program.info.shared_memory_scratch_size =
-        scratch_base + scratch_size - runtime_info.hw.cs.shared_memory_size;
 
     for (IR::Inst* inst : worklist) {
         LOG_INFO(Render_Recompiler, "Lowering {} instruction for wave64", inst->GetOpcode());
