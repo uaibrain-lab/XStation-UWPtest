@@ -1,0 +1,52 @@
+# Roadmap — Detroit: Become Human no Xbox Series S
+
+Atualizado em 2026-12-14. Escopo: PS4 CUSA08344 v1.00, aplicativo UWP independente em Developer Mode, usando dump próprio autorizado. Não é um port do executável de PC. Cadeia: GCN → shadPS4 → SPIR-V → Mesa Dozen/NIR → DXIL → D3D12. Não alterar Arara ou os outros títulos nesta fase.
+
+## Definição de concluído
+
+Campanha integral até créditos no Series S, todos os tipos de QTE, áudio audível e sincronizado, cinemáticas, saves persistentes, estabilidade prolongada, ausência de defeitos gráficos relevantes. Meta: saída 1080p, resolução interna sustentável, 30 FPS com p95 de frametime ≤33,3 ms nas cenas-alvo. Sem alegar conclusão com testes CPU, build ou menu. A aprovação de áudio exige som real, não fallback silencioso.
+
+## Caminho crítico e marcos
+
+DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 → DET-017 → campanha. DET-007 depende de defeito reproduzido em DET-008; não criar override artificial. Trabalho de código independente pode avançar em paralelo antes da validação em hardware. Um Series S é necessário para o aceite; Series X histórico não substitui essa validação. Se o binário tuned ou Series X não estiver disponível, registrar a lacuna e estabelecer novo baseline no Series S sem afirmar equivalência.
+
+| Marco | ID (prioridade da auditoria) | Pendência / aceite | Estado |
+|---|---|---|---|
+| M0 | DET-001 P0 | Reconciliar runtime tuned com snapshot, registrar hashes e diff; build limpa, rota The Hostage, 3 boots, 27–30 FPS no X como referência histórica | Aberto: binário tuned e hardware não confirmados |
+| M0 | DET-018 P4 | Cinco boots com logs distintos e descarte do mais antigo no sexto | Código e regressão CI aprovados; console pendente |
+| M0 | DET-019 P4 | Isolar workarounds de outros títulos; listar imports não resolvidos | Denylist automática de God of War removida; auditoria dos demais workarounds/imports e console pendentes |
+| M0 | DET-020 P4 | Documentação coerente com o mixer e com a validação real | Descrição de áudio corrigida; validação sonora pendente |
+| M1 | DET-002 P0 | Telemetria por segundo de memória UWP, FPS, p95/p99, pipelines e staging; 3 boots e rota Chapter 1 por 15 min, frio/quente | Aberto; verificar host existente antes de implementar |
+| M1 | DET-015 P3 | Afinidade ciente da topologia, log do retorno ou falha no S/X | Aberto |
+| M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial: regressões CPU e cache v58; GPU pendente |
+| M2 | DET-003 P1 | Investigar c0000374; ≥50 boots sem falha ou causa raiz corrigida e documentada | Hipótese herdada de GoW, não comprovada no Detroit |
+| M2 | DET-004 P1 | Não fechar após save normal; 10 saves seguidos, jogo continua | Código corrigido, regressão CI aprovada; console pendente |
+| M2 | DET-005 P1 | Save → fechar → reabrir → continuar; matar durante escrita; suspend/resume; exportação e reinstalação documentadas | Transações e metadados testados em CPU; ciclo de vida pendente |
+| M2 | DET-006 P1 | Audio3d SDL3: música, voz e efeitos audíveis, log SDL stereo, sincronização | Mixer estéreo implementado; hardware pendente |
+| M3 | DET-008 P2 | Diferencial PC, ≥10 cenas, classificar divergências em recompilador/Dozen/hardware | Aberto |
+| M3 | DET-007 P2 | Overrides específicos do Detroit apenas com defeito reproduzível e captura antes/depois | Condicional a DET-008; hash diferente não é objetivo isolado |
+| M3 | DET-010 P2 | Readbacks 1 vs 2 em ≥5 cenas, sem diferenças visíveis (partículas, cabelo, cubemaps) | Aberto |
+| M4 | DET-011 P2 | Todos os tipos de QTE e rumble exercitados, mapeamento Xbox documentado | Toque/IMU/rumble testados em simulação; campanha pendente |
+| M4 | DET-012 P2 | Identificar API das cinemáticas por imports/execução; sem tela preta, erro A/V <80 ms | Aberto |
+| M4 | DET-016 P3 | Reduzir tempo de decodificação H.264 1080p sem artefatos/reordenação | Depende de DET-012 e profiling |
+| M5 | DET-013 P3 | Perfil de resolução Series S com p95 ≤33,3 ms em 5 cenas-alvo | Aberto |
+| M5 | DET-014 P3 | Cache frio/morno/quente em três passagens, reduzir hitches de compilação | Cache e invalidação implementados; métricas pendentes |
+| M6 | DET-017 P3 | 2h contínuas sem crash, crescimento monotônico de memória ou falhas de alocação | Aberto |
+| M6 | Final | Todos os capítulos até os créditos, com checkpoints e seleção de capítulo | Não validado |
+
+## Evidências já versionadas
+
+- Audio3d: ec21f855; PCM estéreo, não áudio espacial validado.
+- Divergência, wave64/LDS: 3ef3ed7, 06c47b3, 053a18a, c4778e0, 489dfc7. Cache v58; testes IR simulados não são GPU tests.
+- DET-004: [bcc3dc76](https://github.com/uaibrain-lab/XStation-UWPtest/commit/bcc3dc76bd1fbf0ef54c35d81a50d7ac843c847d), [CI 49383768711](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49383768711).
+- DET-018: [00a1291](https://github.com/uaibrain-lab/XStation-UWPtest/commit/00a12912d271e615bc626fb8538fb8b050dbf967), [CI 49384539972](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49384539972).
+- DET-019: nesta revisão, remove-se a atribuição automática de BB_NO_CREATE_CS=3eac35c9 somente no entry CUSA08344, preservando override manual; regressão de isolamento adicionada ao CI existente.
+- Baseline histórico: [COMPATIBILITY.md](COMPATIBILITY.md) e [BUILD-VALIDATION.json](BUILD-VALIDATION.json). Não equivalem à main atual no console.
+
+## Matriz de validação e coleta
+
+Em cada teste registrar modelo S/X, CUSA08344 v1.00, commit, hashes de runtime/Dozen/pacote, cache frio/quente, resolução interna/saída, duração/rota, FPS médio, p95/p99, pico e limite de memória, falhas e logs. Medir sem depurador quando relevante para limites de memória. QTEs: botão simples/segurado, mashing, analógico direcional/circular, swipe, inclinação, sacudida, diálogo cronometrado e combinações. Testar save interrompido com cópia de segurança, recuperação, suspend/resume e reinstalação. Sem apagar saves reais. Repetir cenas dinâmicas e medir hitches em 3 passagens.
+
+## Próxima execução
+
+DET-002: verificar a instrumentação existente em source/game_app.cpp e renderer; acrescentar somente o que falta para memória UWP e associação com frametime. DET-015 e DET-019 (imports e demais workarounds) podem avançar enquanto hardware não estiver acessível. Usar testes focais e reservar builds completos para baseline e marcos reais. Ao não restar trabalho útil sem hardware/dump, registrar uma ação concreta para retomada e pausar. Sem prometer prazos ou publicar release. Após Detroit aprovado, seguir a fila sequencial The Last of Us Remastered → God of War (2018), em branches isoladas e apps independentes; nenhuma migração antes do aceite.

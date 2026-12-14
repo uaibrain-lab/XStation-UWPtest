@@ -8,7 +8,7 @@ XStation provides a console dashboard, game details and settings, USB discovery,
 
 Version **0.1.4.86** adds built-in lighter textures for Bloodborne to reduce memory use and improve performance, a visible preparation progress screen, and log export to Xbox storage without a USB drive. Bloodborne still defaults to 30 FPS. Download the MSIX from [Releases](https://github.com/BBCPrince/XStation-UWP/releases).
 
-[Game compatibility and FPS](docs/COMPATIBILITY.md) | [Build from source](docs/BUILD.md) | [Runtime build guide](docs/RUNTIMES.md) | [Source scope](SOURCE-SCOPE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Detroit Series S development roadmap](docs/DETROIT-ROADMAP.md) | [Game compatibility and FPS](docs/COMPATIBILITY.md) | [Build from source](docs/BUILD.md) | [Runtime build guide](docs/RUNTIMES.md) | [Source scope](SOURCE-SCOPE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## Games and measured Xbox performance
 

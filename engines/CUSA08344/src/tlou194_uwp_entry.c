@@ -164,9 +164,8 @@ __declspec(dllexport) int __cdecl tlou_uwp_run_game(const char*local,const char*
     (dt-xlog1, 19.5 FPS); relaxed: 23.5-25 FPS, same picture (dt-xrelax1). */
  if(!getenv("BB_READBACKS")&&!set("BB_READBACKS","1"))return 5;
  if(!set("BB_BUFFER_ARENAS","dense")||!set("BB_STAGING_KEEP_MB","32")||!set("BB_STAGING_KEEP_VRAM_MB","16"))return 5;
- /* God of War port (2026-11-04): cs 0x3eac35c9 fails to build on the Xbox at every boot and about half
-    of the boots then died of heap corruption after the warm-up (xbox-boot24/25/26/30): never built. */
- if(!getenv("BB_NO_CREATE_CS")&&!set("BB_NO_CREATE_CS","3eac35c9"))return 5;
+ /* Detroit: do not inherit God of War's compute-pipeline denylist.
+    BB_NO_CREATE_CS is an explicit diagnostic override only (bb-env.txt). */
  /* God of War port (2026-11-04), workaround: about a third of the Xbox boots died of heap corruption a
     few seconds after the pipeline warm-up (boot24-26, 30, 37, 40, 43, 45, 46, 48, 49, 53, 54, 79), never
     with the startup heap checkpoints on (boot57-62, 69-72: ten in a row). The checks (HeapValidate at
