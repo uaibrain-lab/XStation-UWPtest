@@ -615,6 +615,91 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MED3_U32(false, inst);
     case Opcode::V_SAD_U32:
         return V_SAD_U32(inst);
+    case Opcode::V_SAD_U8:
+    case Opcode::V_SAD_HI_U8:
+    case Opcode::V_SAD_U16: {
+        const IR::U32 a{GetSrc(inst.src[0])}, b{GetSrc(inst.src[1])};
+        const IR::U32 accum{GetSrc(inst.src[2])};
+        const u32 width = inst.opcode == Opcode::V_SAD_U16 ? 16u : 8u;
+        IR::U32 sum = ir.Imm32(0u);
+        for (u32 offset = 0; offset < 32; offset += width) {
+            const IR::U32 x{ir.BitFieldExtract(a, ir.Imm32(offset), ir.Imm32(width))};
+            const IR::U32 y{ir.BitFieldExtract(b, ir.Imm32(offset), ir.Imm32(width))};
+            const IR::U32 diff{ir.ISub(ir.UMax(x, y), ir.UMin(x, y))};
+            sum = ir.IAdd(sum, diff);
+        }
+        if (inst.opcode == Opcode::V_SAD_HI_U8) {
+            sum = ir.ShiftLeftLogical(sum, ir.Imm32(16u));
+        }
+        SetDst(inst.dst[0], ir.IAdd(accum, sum));
+        return;
+    }
+    case Opcode::V_LERP_U8: {
+        const IR::U32 a{GetSrc(inst.src[0])}, b{GetSrc(inst.src[1])};
+        const IR::U32 rounding{GetSrc(inst.src[2])};
+        IR::U32 packed = ir.Imm32(0u);
+        for (u32 offset = 0; offset < 32; offset += 8) {
+            const IR::U32 x{ir.BitFieldExtract(a, ir.Imm32(offset), ir.Imm32(8u))};
+            const IR::U32 y{ir.BitFieldExtract(b, ir.Imm32(offset), ir.Imm32(8u))};
+            const IR::U32 r{ir.BitFieldExtract(rounding, ir.Imm32(offset), ir.Imm32(1u))};
+            const IR::U32 average{ir.ShiftRightLogical(ir.IAdd(ir.IAdd(x, y), r), ir.Imm32(1u))};
+            packed = ir.BitFieldInsert(packed, average, ir.Imm32(offset), ir.Imm32(8u));
+        }
+        SetDst(inst.dst[0], packed);
+        return;
+    }
+    case Opcode::V_DIV_FIXUP_F32: {
+        const IR::F32 q{GetSrc<IR::F32>(inst.src[0])};
+        const IR::F32 d{GetSrc<IR::F32>(inst.src[1])};
+        const IR::F32 n{GetSrc<IR::F32>(inst.src[2])};
+        const IR::U32 qb = ir.BitCast<IR::U32>(q);
+        const IR::U32 db = ir.BitCast<IR::U32>(d);
+        const IR::U32 nb = ir.BitCast<IR::U32>(n);
+        const IR::U32 sign{ir.BitwiseAnd(ir.BitwiseXor(db, nb), ir.Imm32(0x80000000u))};
+        const IR::U32 inf{ir.BitwiseOr(sign, ir.Imm32(0x7f800000u))};
+        const IR::U1 dz = ir.FPEqual(d, ir.Imm32(0.0f));
+        const IR::U1 nz = ir.FPEqual(n, ir.Imm32(0.0f));
+        const IR::U1 di = ir.FPIsInf(d), ni = ir.FPIsInf(n);
+        const IR::U1 dn = ir.FPIsNan(d), nn = ir.FPIsNan(n);
+        const IR::U1 ns = ir.LogicalAnd(nn, ir.IEqual(
+            ir.BitwiseAnd(nb, ir.Imm32(0x00400000u)), ir.Imm32(0u)));
+        IR::U32 result{ir.Select(ir.FPIsNan(q), inf, qb)};
+        result = IR::U32{ir.Select(ir.LogicalOr(di, nz), sign, result)};
+        result = IR::U32{ir.Select(ir.LogicalOr(dz, ni), inf, result)};
+        result = IR::U32{ir.Select(ir.LogicalOr(ir.LogicalAnd(dz, nz), ir.LogicalAnd(di, ni)),
+                                  ir.Imm32(0xffc00000u), result)};
+        result = IR::U32{ir.Select(nn, ir.BitwiseOr(nb, ir.Imm32(0x00400000u)), result)};
+        result = IR::U32{ir.Select(ir.LogicalAnd(dn, ir.LogicalNot(ns)),
+                                  ir.BitwiseOr(db, ir.Imm32(0x00400000u)), result)};
+        SetDst(inst.dst[0], result);
+        return;
+    }
+    case Opcode::V_DIV_FIXUP_F64: {
+        const IR::F64 q{GetSrc64<IR::F64>(inst.src[0])};
+        const IR::F64 d{GetSrc64<IR::F64>(inst.src[1])};
+        const IR::F64 n{GetSrc64<IR::F64>(inst.src[2])};
+        const auto bits = [&](const IR::F64& value) -> IR::U64 {
+            return ir.PackUint2x32(ir.UnpackDouble2x32(value));
+        };
+        const IR::U64 qb = bits(q), db = bits(d), nb = bits(n);
+        const IR::U64 sign{ir.BitwiseAnd(ir.BitwiseXor(db, nb), ir.Imm64(u64{0x8000000000000000ull}))};
+        const IR::U64 inf{ir.BitwiseOr(sign, ir.Imm64(u64{0x7ff0000000000000ull}))};
+        const IR::U64 quiet = ir.Imm64(u64{0x0008000000000000ull});
+        const IR::U1 dz = ir.FPEqual(d, ir.Imm64(0.0));
+        const IR::U1 nz = ir.FPEqual(n, ir.Imm64(0.0));
+        const IR::U1 di = ir.FPIsInf(d), ni = ir.FPIsInf(n);
+        const IR::U1 dn = ir.FPIsNan(d), nn = ir.FPIsNan(n);
+        const IR::U1 ns = ir.LogicalAnd(nn, ir.IEqual(ir.BitwiseAnd(nb, quiet), ir.Imm64(u64{0})));
+        IR::U64 result{ir.Select(ir.FPIsNan(q), inf, qb)};
+        result = IR::U64{ir.Select(ir.LogicalOr(di, nz), sign, result)};
+        result = IR::U64{ir.Select(ir.LogicalOr(dz, ni), inf, result)};
+        result = IR::U64{ir.Select(ir.LogicalOr(ir.LogicalAnd(dz, nz), ir.LogicalAnd(di, ni)),
+                                  ir.Imm64(u64{0xfff8000000000000ull}), result)};
+        result = IR::U64{ir.Select(nn, ir.BitwiseOr(nb, quiet), result)};
+        result = IR::U64{ir.Select(ir.LogicalAnd(dn, ir.LogicalNot(ns)), ir.BitwiseOr(db, quiet), result)};
+        SetDst64(inst.dst[0], result);
+        return;
+    }
     case Opcode::V_CVT_PK_U16_U32:
         return V_CVT_PK_U16_U32(inst);
     case Opcode::V_CVT_PK_I16_I32:
