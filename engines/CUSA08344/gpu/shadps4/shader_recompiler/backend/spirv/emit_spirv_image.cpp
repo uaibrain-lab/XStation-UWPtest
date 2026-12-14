@@ -76,15 +76,39 @@ struct ImageOperands {
 // rejects the whole shader ("sample_* instructions require resource to be declared to return UNORM,
 // SNORM or FLOAT"), so the shader is never built: cs 0x6769a3fd and 0x9747d69d, which assemble the lit
 // picture, were skipped (intro black, chapter 1 too dark). Integer textures have no filtering, so this
-// is a texel read at the coordinates clamped to the image. 2D only; BB_INT_FETCH=0: off.
+// is a point texel read with guest sampler addressing; BB_INT_FETCH=0: off.
 static bool IntegerSampleAsFetch(EmitContext& ctx, u32 handle) {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_INT_FETCH");
         return !(env && env[0] == '0');
     }();
     const auto& texture = ctx.images[handle & 0xFFFF];
-    return enabled && texture.is_integer && !texture.is_storage &&
-           texture.view_type == AmdGpu::ImageType::Color2D;
+    if (!enabled || !texture.is_integer || texture.is_storage) return false;
+    switch (texture.view_type) {
+    case AmdGpu::ImageType::Color1D:
+    case AmdGpu::ImageType::Color1DArray:
+    case AmdGpu::ImageType::Color2D:
+    case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Color3D:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Spatial dimensions exclude the array layer, which is never normalized.
+static u32 IntegerSpatialDimensions(AmdGpu::ImageType type) {
+    switch (type) {
+    case AmdGpu::ImageType::Color1D:
+    case AmdGpu::ImageType::Color1DArray: return 1;
+    case AmdGpu::ImageType::Color2D:
+    case AmdGpu::ImageType::Color2DArray: return 2;
+    case AmdGpu::ImageType::Color3D: return 3;
+    default: UNREACHABLE();
+    }
+}
+static bool IntegerArray(AmdGpu::ImageType type) {
+    return type == AmdGpu::ImageType::Color1DArray || type == AmdGpu::ImageType::Color2DArray;
 }
 
 // Integer texture sampling on Dozen must use point texel fetches.
@@ -111,17 +135,23 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
     const Id lod = sampler.mip_filter.Value() == AmdGpu::MipFilter::None
         ? ctx.u32_zero_value : ctx.OpConvertFToU(ctx.U32[1],
             ctx.OpFClamp(ctx.F32[1], rounded_lod, ctx.f32_zero_value, last_f));
-    const Id size = ctx.OpImageQuerySizeLod(ctx.U32[2], image, lod);
-    const Id size_f = ctx.OpConvertUToF(ctx.F32[2], size);
+    const u32 spatial = IntegerSpatialDimensions(texture.view_type);
+    const bool array = IntegerArray(texture.view_type);
+    const u32 components = spatial + (array ? 1u : 0u);
+    const Id size = ctx.OpImageQuerySizeLod(ctx.U32[components], image, lod);
+    const Id size_f = ctx.OpConvertUToF(ctx.F32[components], size);
     const Id offsets = offset.IsEmpty()
-        ? ctx.ConstantNull(ctx.S32[2]) : ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
+        ? ctx.ConstantNull(ctx.S32[spatial]) : ctx.OpBitcast(ctx.S32[spatial], ctx.Def(offset));
+    const auto extract = [&](Id value, Id scalar_type, u32 count, u32 component) {
+        return count == 1 ? value : ctx.OpCompositeExtract(scalar_type, value, component);
+    };
     const auto axis = [&](u32 component, AmdGpu::ClampMode mode) -> std::pair<Id, Id> {
         const Id type = ctx.F32[1];
         const Id z = ctx.f32_zero_value, o = ctx.ConstF32(1.f);
         const Id two = ctx.ConstF32(2.f);
-        const Id dimension = ctx.OpFMax(type, o, ctx.OpCompositeExtract(type, size_f, component));
+        const Id dimension = ctx.OpFMax(type, o, extract(size_f, type, components, component));
         const Id last = ctx.OpFSub(type, dimension, o);
-        Id coord = ctx.OpCompositeExtract(type, coords, component);
+        Id coord = extract(coords, type, components, component);
         const bool repeat = mode == AmdGpu::ClampMode::Wrap;
         const bool mirror = mode == AmdGpu::ClampMode::Mirror;
         const bool mirror_once = mode == AmdGpu::ClampMode::MirrorOnceLastTexel ||
@@ -135,7 +165,7 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
         // Reduce periodic coordinates before scaling to avoid float overflow.
         if (repeat || mirror) coord = ctx.OpFMod(type, coord, repeat ? o : two);
         if (mirror_once) coord = ctx.OpFAbs(type, coord);
-        const Id delta = ctx.OpConvertSToF(type, ctx.OpCompositeExtract(ctx.S32[1], offsets, component));
+        const Id delta = ctx.OpConvertSToF(type, extract(offsets, ctx.S32[1], spatial, component));
         Id index = ctx.OpFAdd(type, ctx.OpFloor(type, ctx.OpFMul(type, coord, dimension)), delta);
         if (repeat) {
             index = ctx.OpFMod(type, index, dimension);
@@ -159,19 +189,39 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
         const Id bounded = ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(type, index, z, last));
         return {bounded, outside};
     };
-    const auto [x, x_border] = axis(0, sampler.clamp_x.Value());
-    const auto [y, y_border] = axis(1, sampler.clamp_y.Value());
-    const Id xy = ctx.OpCompositeConstruct(ctx.U32[2], x, y);
+    std::array<Id, 3> indices{};
+    const std::array modes{sampler.clamp_x.Value(), sampler.clamp_y.Value(), sampler.clamp_z.Value()};
+    Id outside{};
+    for (u32 c = 0; c < spatial; ++c) {
+        const auto [index, border] = axis(c, modes[c]);
+        indices[c] = index;
+        if (Sirit::ValidId(border)) {
+            outside = Sirit::ValidId(outside)
+                ? ctx.OpLogicalOr(ctx.U1[1], outside, border) : border;
+        }
+    }
+    if (array) {
+        const Id type = ctx.F32[1];
+        const Id layer = extract(coords, type, components, spatial);
+        const Id count = extract(size_f, type, components, spatial);
+        const Id safe = ctx.OpSelect(type, ctx.OpIsNan(ctx.U1[1], layer),
+                                      ctx.f32_zero_value, layer);
+        const Id rounded = ctx.OpFloor(type, ctx.OpFAdd(type, safe, ctx.ConstF32(0.5f)));
+        const Id last = ctx.OpFMax(type, ctx.f32_zero_value,
+                                   ctx.OpFSub(type, count, ctx.ConstF32(1.f)));
+        indices[spatial] = ctx.OpConvertFToU(ctx.U32[1],
+            ctx.OpFClamp(type, rounded, ctx.f32_zero_value, last));
+    }
+    const Id texel_coords = components == 1 ? indices[0] :
+        components == 2 ? ctx.OpCompositeConstruct(ctx.U32[2], indices[0], indices[1]) :
+        ctx.OpCompositeConstruct(ctx.U32[3], indices[0], indices[1], indices[2]);
     const std::array<Id, 1> operands{lod};
-    const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, xy,
+    const Id sampled = ctx.OpImageFetch(texture.data_types->Get(4), image, texel_coords,
                                         spv::ImageOperandsMask::Lod, operands);
     const Id value = ctx.OpBitcast(ctx.U32[4], sampled);
-    if (!Sirit::ValidId(x_border) && !Sirit::ValidId(y_border)) {
+    if (!Sirit::ValidId(outside)) {
         return ctx.OpBitcast(ctx.F32[4], value);
     }
-    const Id outside = !Sirit::ValidId(x_border) ? y_border :
-        !Sirit::ValidId(y_border) ? x_border :
-        ctx.OpLogicalOr(ctx.U1[1], x_border, y_border);
     const auto border_type = sampler.border_color_type.Value();
     // These are integer values, not the bit patterns of 1.0f. A bitcast
     // into the IR's F32x4 carrier is performed only after selecting them.
@@ -196,13 +246,21 @@ static Id IntegerGradientLod(EmitContext& ctx, u32 handle, Id dx, Id dy) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     ctx.AddCapability(spv::Capability::ImageQuery);
-    const Id dimensions = ctx.OpConvertUToF(ctx.F32[2],
-        ctx.OpImageQuerySizeLod(ctx.U32[2], image, ctx.u32_zero_value));
+    const u32 spatial = IntegerSpatialDimensions(texture.view_type);
+    const u32 components = spatial + (IntegerArray(texture.view_type) ? 1u : 0u);
+    const Id dimensions = ctx.OpConvertUToF(ctx.F32[components],
+        ctx.OpImageQuerySizeLod(ctx.U32[components], image, ctx.u32_zero_value));
     const auto length_squared = [&](Id derivative) {
-        const Id scaled = ctx.OpFMul(ctx.F32[2], derivative, dimensions);
-        const Id square = ctx.OpFMul(ctx.F32[2], scaled, scaled);
-        return ctx.OpFAdd(ctx.F32[1], ctx.OpCompositeExtract(ctx.F32[1], square, 0u),
-                         ctx.OpCompositeExtract(ctx.F32[1], square, 1u));
+        Id sum = ctx.f32_zero_value;
+        for (u32 c = 0; c < spatial; ++c) {
+            const Id d = spatial == 1 ? derivative :
+                ctx.OpCompositeExtract(ctx.F32[1], derivative, c);
+            const Id dim = components == 1 ? dimensions :
+                ctx.OpCompositeExtract(ctx.F32[1], dimensions, c);
+            const Id scaled = ctx.OpFMul(ctx.F32[1], d, dim);
+            sum = ctx.OpFAdd(ctx.F32[1], sum, ctx.OpFMul(ctx.F32[1], scaled, scaled));
+        }
+        return sum;
     };
     const Id rho2 = ctx.OpFMax(ctx.F32[1], length_squared(dx), length_squared(dy));
     const Id positive = ctx.OpFMax(ctx.F32[1], rho2, ctx.ConstF32(1.17549435e-38f));
@@ -240,8 +298,16 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     if (IntegerSampleAsFetch(ctx, handle)) {
         Id lod = ctx.f32_zero_value;
         if (ctx.sw_stage == SwStage::Fragment) {
-            lod = IntegerGradientLod(ctx, handle, ctx.OpDPdx(ctx.F32[2], coords),
-                                     ctx.OpDPdy(ctx.F32[2], coords));
+            const auto view_type = ctx.images[handle & 0xFFFF].view_type;
+            const u32 spatial = IntegerSpatialDimensions(view_type);
+            Id spatial_coords = coords;
+            if (IntegerArray(view_type)) {
+                const Id x = ctx.OpCompositeExtract(ctx.F32[1], coords, 0u);
+                spatial_coords = spatial == 1 ? x : ctx.OpCompositeConstruct(ctx.F32[2],
+                    x, ctx.OpCompositeExtract(ctx.F32[1], coords, 1u));
+            }
+            lod = IntegerGradientLod(ctx, handle, ctx.OpDPdx(ctx.F32[spatial], spatial_coords),
+                                     ctx.OpDPdy(ctx.F32[spatial], spatial_coords));
             const auto sampler = ctx.info.samplers[handle >> 16].GetSharp(ctx.info);
             lod = ctx.OpFAdd(ctx.F32[1], lod, ctx.ConstF32(sampler.LodBias()));
             if (Sirit::ValidId(bias)) lod = ctx.OpFAdd(ctx.F32[1], lod, bias);
