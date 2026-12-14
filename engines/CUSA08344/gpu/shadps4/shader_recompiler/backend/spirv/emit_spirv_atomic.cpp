@@ -20,7 +20,8 @@ std::pair<Id, Id> AtomicArgs(EmitContext& ctx) {
 // speculative read made before another invocation modified the address.
 // All paths use the same pointer and the loop has a single merge/continue.
 template <typename Update>
-Id AtomicUpdateU32(EmitContext& ctx, Id pointer, Update&& update) {
+Id AtomicUpdateU32(EmitContext& ctx, Id pointer, Update&& update, Id storage_type = {}) {
+    const Id type = Sirit::ValidId(storage_type) ? storage_type : ctx.U32[1];
     const auto [scope, semantics] = AtomicArgs(ctx);
     const Id header = ctx.OpLabel(), body = ctx.OpLabel();
     const Id next = ctx.OpLabel(), merge = ctx.OpLabel();
@@ -29,25 +30,20 @@ Id AtomicUpdateU32(EmitContext& ctx, Id pointer, Update&& update) {
     ctx.OpLoopMerge(merge, next, spv::LoopControlMask::MaskNone);
     ctx.OpBranch(body);
     ctx.AddLabel(body);
-    const Id previous = ctx.OpAtomicLoad(ctx.U32[1], pointer, scope, semantics);
-    const Id desired = update(previous);
-    const Id actual = ctx.OpAtomicCompareExchange(ctx.U32[1], pointer, scope,
+    const Id previous = ctx.OpAtomicLoad(type, pointer, scope, semantics);
+    const Id previous_bits = type == ctx.U32[1] ? previous : ctx.OpBitcast(ctx.U32[1], previous);
+    const Id desired_bits = update(previous_bits);
+    const Id desired = type == ctx.U32[1] ? desired_bits : ctx.OpBitcast(type, desired_bits);
+    const Id actual = ctx.OpAtomicCompareExchange(type, pointer, scope,
         semantics, semantics, desired, previous);
     ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], actual, previous), merge, next);
     ctx.AddLabel(next);
     ctx.OpBranch(header);
     ctx.AddLabel(merge);
-    return previous;
+    return previous_bits;
 }
 
-Id BufferAtomicFloatMinMax(EmitContext& ctx, u32 handle, Id address, Id value, bool maximum) {
-    if (ctx.IsNullBuffer(handle)) return ctx.f32_zero_value;
-    const auto& buffer = ctx.buffers[handle];
-    if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
-        address = ctx.OpIAdd(ctx.U32[1], address, offset);
-    }
-    const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
-    const Id pointer = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address);
+Id AtomicFloatMinMax(EmitContext& ctx, Id pointer, Id value, bool maximum, Id storage_type) {
     const Id bits = ctx.OpBitcast(ctx.U32[1], value);
     const Id old = AtomicUpdateU32(ctx, pointer, [&](Id previous) {
         const Id old_f = ctx.OpBitcast(ctx.F32[1], previous);
@@ -64,8 +60,19 @@ Id BufferAtomicFloatMinMax(EmitContext& ctx, u32 handle, Id address, Id value, b
         desired = ctx.OpSelect(ctx.U32[1], zero_pair, zero_bits, desired);
         desired = ctx.OpSelect(ctx.U32[1], ctx.OpIsNan(ctx.U1[1], old_f), bits, desired);
         return ctx.OpSelect(ctx.U32[1], ctx.OpIsNan(ctx.U1[1], value), previous, desired);
-    });
+    }, storage_type);
     return ctx.OpBitcast(ctx.F32[1], old);
+}
+
+Id BufferAtomicFloatMinMax(EmitContext& ctx, u32 handle, Id address, Id value, bool maximum) {
+    if (ctx.IsNullBuffer(handle)) return ctx.f32_zero_value;
+    const auto& buffer = ctx.buffers[handle];
+    if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+        address = ctx.OpIAdd(ctx.U32[1], address, offset);
+    }
+    const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
+    const Id pointer = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address);
+    return AtomicFloatMinMax(ctx, pointer, value, maximum, ctx.U32[1]);
 }
 
 Id SharedAtomicU32(EmitContext& ctx, Id offset, Id value,
@@ -181,9 +188,14 @@ Id ImageAtomicU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id va
                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
     if (ctx.IsNullImage(handle)) return ctx.u32_zero_value;
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords, ctx.ConstU32(0U))};
+    const Id type = texture.data_types->Get(1);
+    ASSERT_MSG(type == ctx.U32[1] || type == ctx.S32[1], "Integer image atomic requires integer image");
+    const Id pointer = ctx.OpImageTexelPointer(type == ctx.S32[1] ? ctx.image_s32 : ctx.image_u32,
+                                               texture.id, coords, ctx.u32_zero_value);
+    const Id operand = type == ctx.U32[1] ? value : ctx.OpBitcast(type, value);
     const auto [scope, semantics]{AtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, value);
+    const Id old = (ctx.*atomic_func)(type, pointer, scope, semantics, operand);
+    return type == ctx.U32[1] ? old : ctx.OpBitcast(ctx.U32[1], old);
 }
 
 Id ImageAtomicF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value,
@@ -200,9 +212,14 @@ Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
                          Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id, Id, Id)) {
     if (ctx.IsNullImage(handle)) return ctx.u32_zero_value;
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer{ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords, ctx.ConstU32(0U))};
+    const Id type = texture.data_types->Get(1);
+    ASSERT_MSG(type == ctx.U32[1] || type == ctx.S32[1], "Integer image CAS requires integer image");
+    const Id pointer = ctx.OpImageTexelPointer(type == ctx.S32[1] ? ctx.image_s32 : ctx.image_u32,
+                                               texture.id, coords, ctx.u32_zero_value);
+    const auto cast = [&](Id v) { return type == ctx.U32[1] ? v : ctx.OpBitcast(type, v); };
     const auto [scope, semantics]{AtomicArgs(ctx)};
-    return (ctx.*atomic_func)(ctx.U32[1], pointer, scope, semantics, semantics, value, cmp_value);
+    const Id old = (ctx.*atomic_func)(type, pointer, scope, semantics, semantics, cast(value), cast(cmp_value));
+    return type == ctx.U32[1] ? old : ctx.OpBitcast(ctx.U32[1], old);
 }
 } // Anonymous namespace
 
@@ -423,52 +440,41 @@ Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
     return ImageAtomicU32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicUMax);
 }
 
-Id EmitImageAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {
-    if (ctx.profile.supports_image_fp32_atomic_min_max) {
-        return ImageAtomicF32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicFMax);
+static Id ImageFloatMinMax(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
+                           Id value, bool maximum) {
+    if (ctx.IsNullImage(handle)) return ctx.f32_zero_value;
+    const auto& texture = ctx.images[handle & 0xFFFF];
+    const Id type = texture.data_types->Get(1);
+    if (type == ctx.F32[1] && ctx.profile.supports_image_fp32_atomic_min_max) {
+        return ImageAtomicF32(ctx, inst, handle, coords, value,
+            maximum ? &Sirit::Module::OpAtomicFMax : &Sirit::Module::OpAtomicFMin);
     }
+    // Integer-backed float bit patterns can use integer CAS. A genuine R32f
+    // image needs a compatible R32ui view when native FP atomics are absent.
+    // Do not generate an invalid integer texel pointer to a float image.
+    ASSERT_MSG(type == ctx.U32[1] || type == ctx.S32[1],
+               "FP image atomic requires native support or integer alias view");
+    const Id pointer = ctx.OpImageTexelPointer(type == ctx.S32[1] ? ctx.image_s32 : ctx.image_u32,
+                                               texture.id, coords, ctx.u32_zero_value);
+    return AtomicFloatMinMax(ctx, pointer, value, maximum, type);
+}
 
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    // OpSelect requires a bool condition; produce one by comparing the sign bit to 0.
-    const auto sign_bit_set = ctx.OpINotEqual(
-        ctx.U1[1],
-        ctx.OpBitFieldUExtract(ctx.U32[1], u32_value, ctx.ConstU32(31u), ctx.ConstU32(1u)),
-        ctx.u32_zero_value);
-
-    const auto result = ctx.OpSelect(
-        ctx.F32[1], sign_bit_set,
-        EmitBitCastF32U32(ctx, EmitImageAtomicUMin32(ctx, inst, handle, coords, u32_value)),
-        EmitBitCastF32U32(ctx, EmitImageAtomicSMax32(ctx, inst, handle, coords, u32_value)));
-
-    return result;
+Id EmitImageAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {
+    return ImageFloatMinMax(ctx, inst, handle, coords, value, true);
 }
 
 Id EmitImageAtomicFMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value) {
-    if (ctx.profile.supports_image_fp32_atomic_min_max) {
-        return ImageAtomicF32(ctx, inst, handle, coords, value, &Sirit::Module::OpAtomicFMin);
-    }
-
-    const auto u32_value = ctx.OpBitcast(ctx.U32[1], value);
-    // OpSelect requires a bool condition; produce one by comparing the sign bit to 0.
-    const auto sign_bit_set = ctx.OpINotEqual(
-        ctx.U1[1],
-        ctx.OpBitFieldUExtract(ctx.U32[1], u32_value, ctx.ConstU32(31u), ctx.ConstU32(1u)),
-        ctx.u32_zero_value);
-
-    const auto result = ctx.OpSelect(
-        ctx.F32[1], sign_bit_set,
-        EmitBitCastF32U32(ctx, EmitImageAtomicUMax32(ctx, inst, handle, coords, u32_value)),
-        EmitBitCastF32U32(ctx, EmitImageAtomicSMin32(ctx, inst, handle, coords, u32_value)));
-
-    return result;
+    return ImageFloatMinMax(ctx, inst, handle, coords, value, false);
 }
 
 static Id ImageAtomicBoundedCounter(EmitContext& ctx, u32 handle, Id coords, Id limit,
                                     bool increment) {
     if (ctx.IsNullImage(handle)) return ctx.u32_zero_value;
     const auto& texture = ctx.images[handle & 0xFFFF];
-    const Id pointer = ctx.OpImageTexelPointer(ctx.image_u32, texture.id, coords,
-                                              ctx.u32_zero_value);
+    const Id type = texture.data_types->Get(1);
+    ASSERT_MSG(type == ctx.U32[1] || type == ctx.S32[1], "Image counter requires integer image");
+    const Id pointer = ctx.OpImageTexelPointer(type == ctx.S32[1] ? ctx.image_s32 : ctx.image_u32,
+                                              texture.id, coords, ctx.u32_zero_value);
     return AtomicUpdateU32(ctx, pointer, [&](Id previous) {
         if (increment) {
             // GCN: old >= limit ? 0 : old + 1 (unsigned comparison).
@@ -482,7 +488,7 @@ static Id ImageAtomicBoundedCounter(EmitContext& ctx, u32 handle, Id coords, Id 
             ctx.OpUGreaterThan(ctx.U1[1], previous, limit));
         return ctx.OpSelect(ctx.U32[1], wrap, limit,
                             ctx.OpISub(ctx.U32[1], previous, ctx.u32_one_value));
-    });
+    }, type);
 }
 
 Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst*, u32 handle, Id coords, Id limit) {

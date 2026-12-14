@@ -324,6 +324,7 @@ public:
     Id subgroup_local_invocation_id{};
     Id subgroup_lt_mask{};
     Id image_u32{};
+    Id image_s32{};
     Id image_f32{};
 
     Id shared_memory_u16{};

@@ -593,9 +593,9 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Umax:
             return ir.ImageAtomicUMax(handle, body, value, info);
         case AtomicOp::Fmax:
-            return ir.ImageAtomicFMax(handle, body, value, info);
+            return ir.ImageAtomicFMax(handle, body, ir.BitCast<IR::F32>(IR::U32{value}), info);
         case AtomicOp::Fmin:
-            return ir.ImageAtomicFMin(handle, body, value, info);
+            return ir.ImageAtomicFMin(handle, body, ir.BitCast<IR::F32>(IR::U32{value}), info);
         case AtomicOp::And:
             return ir.ImageAtomicAnd(handle, body, value, info);
         case AtomicOp::Or:
@@ -611,7 +611,11 @@ void Translator::IMAGE_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
     }();
     if (mimg.glc) {
-        ir.SetVectorReg(val_reg, IR::U32{prev});
+        if (op == AtomicOp::Fmin || op == AtomicOp::Fmax) {
+            ir.SetVectorReg(val_reg, ir.BitCast<IR::U32>(IR::F32{prev}));
+        } else {
+            ir.SetVectorReg(val_reg, IR::U32{prev});
+        }
     }
 }
 
