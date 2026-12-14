@@ -24,7 +24,15 @@ inline bool IsWorkgroupDivergent(const IR::U1& condition) {
         [](const IR::Inst* inst) -> std::optional<bool> {
             // Subgroup results need not agree across the two hardware waves
             // of a GCN workgroup, even with uniform explicit operands.
-            switch (inst->GetOpcode()) {
+            const auto opcode = inst->GetOpcode();
+            // Atomics return the old value at the memory location; competing
+            // invocations can observe different values even at a uniform address.
+            if ((opcode >= IR::Opcode::SharedAtomicIAdd32 && opcode <= IR::Opcode::SharedAtomicCmpSwap64) ||
+                (opcode >= IR::Opcode::BufferAtomicIAdd32 && opcode <= IR::Opcode::BufferAtomicFCmpSwap32) ||
+                (opcode >= IR::Opcode::ImageAtomicIAdd32 && opcode <= IR::Opcode::ImageAtomicCmpSwap32)) {
+                return true;
+            }
+            switch (opcode) {
             case IR::Opcode::LaneId:
             case IR::Opcode::Ballot:
             case IR::Opcode::GroupAny:
@@ -32,6 +40,9 @@ inline bool IsWorkgroupDivergent(const IR::U1& condition) {
             case IR::Opcode::ReadLane:
             case IR::Opcode::WaveMaxU32:
             case IR::Opcode::InverseBallot:
+            // WriteLane implicitly selects the current lane. The barrier passes
+            // run before LowerWriteLanePass exposes that dependency in IR.
+            case IR::Opcode::WriteLane:
                 return true;
             default:
                 break;

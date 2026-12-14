@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <vector>
 namespace Shader::IR {
 enum class Attribute {GlobalInvocationId,LocalInvocationId,LocalInvocationIndex,SubgroupLtMask,WorkgroupId,WorkgroupIndex};
-enum class Opcode {LaneId,GetAttributeU32,Other,Phi,Ballot,GroupAny,ReadFirstLane,ReadLane,WaveMaxU32,InverseBallot};
+enum class Opcode {LaneId,GetAttributeU32,Other,Phi,Ballot,GroupAny,ReadFirstLane,ReadLane,WaveMaxU32,InverseBallot,WriteLane,SharedAtomicIAdd32,SharedAtomicIAdd64,SharedAtomicCmpSwap64,BufferAtomicIAdd32,BufferAtomicIAdd64,BufferAtomicFCmpSwap32,ImageAtomicIAdd32,ImageAtomicSMin32,ImageAtomicCmpSwap32};
 struct Inst {
     Opcode op; Attribute attr{}; const Inst* child{};
     Opcode GetOpcode() const{return op;}
@@ -77,8 +77,19 @@ int main(){
         const IR::Inst leaf{IR::Opcode::GetAttributeU32,attr};
         assert(!IsWorkgroupDivergent({&leaf}));
     }
+    // Each result can differ despite uniform explicit operands.
+    for(auto op:{IR::Opcode::WriteLane,IR::Opcode::SharedAtomicIAdd32,
+                 IR::Opcode::SharedAtomicIAdd64,IR::Opcode::SharedAtomicCmpSwap64,
+                 IR::Opcode::BufferAtomicIAdd32,IR::Opcode::BufferAtomicIAdd64,
+                 IR::Opcode::BufferAtomicFCmpSwap32,IR::Opcode::ImageAtomicIAdd32,
+                 IR::Opcode::ImageAtomicSMin32,IR::Opcode::ImageAtomicCmpSwap32}){
+        const IR::Inst producer{op};
+        const IR::Inst condition{IR::Opcode::Other,{},&producer};
+        assert(IsWorkgroupDivergent({&producer}));
+        assert(IsWorkgroupDivergent({&condition}));
+    }
 }
 ''')
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-I',str(p),'-I',str(gpu),str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
-print('PASS: lane/local/global index divergence, uniform workgroup IDs and both pass guards')
+print('PASS: lane/local/global index divergence, uniform workgroup IDs, atomic/WriteLane divergence and both pass guards')
