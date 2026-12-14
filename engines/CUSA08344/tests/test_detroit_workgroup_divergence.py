@@ -18,15 +18,22 @@ with tempfile.TemporaryDirectory() as tmp:
     (stub/'breadth_first_search.h').write_text(r'''
 #pragma once
 #include <optional>
+#include <cstddef>
 #include <vector>
 namespace Shader::IR {
 enum class Attribute {GlobalInvocationId,LocalInvocationId,LocalInvocationIndex,SubgroupLtMask,WorkgroupId,WorkgroupIndex};
-enum class Opcode {LaneId,GetAttributeU32,Other};
+enum class Opcode {LaneId,GetAttributeU32,Other,Phi};
 struct Inst {
     Opcode op; Attribute attr{}; const Inst* child{};
     Opcode GetOpcode() const{return op;}
-    struct ArgValue { IR::Attribute attr; IR::Attribute Attribute() const{return attr;} };
-    ArgValue Arg(int) const{return {attr};}
+    struct ArgValue {
+        IR::Attribute attr; unsigned value{};
+        IR::Attribute Attribute() const{return attr;}
+        bool operator!=(const ArgValue& other) const{return attr!=other.attr || value!=other.value;}
+    };
+    std::vector<unsigned> incoming{};
+    size_t NumArgs() const{return incoming.size();}
+    ArgValue Arg(int i) const{return {attr,incoming.empty()?0:incoming.at(i)};}
 };
 struct U1 {
     const IR::Inst* i{};
@@ -46,6 +53,12 @@ using namespace Shader;
 using namespace Shader::Optimization;
 int main(){
     assert(!IsWorkgroupDivergent(IR::U1{}));
+    const IR::Inst phi{IR::Opcode::Phi,{},nullptr,{0,1}};
+    const IR::Inst phi_same{IR::Opcode::Phi,{},nullptr,{7,7}};
+    const IR::Inst phi_use{IR::Opcode::Other,{},&phi};
+    assert(IsWorkgroupDivergent({&phi}));
+    assert(IsWorkgroupDivergent({&phi_use}));
+    assert(!IsWorkgroupDivergent({&phi_same}));
     const IR::Inst lane{IR::Opcode::LaneId};
     assert(IsWorkgroupDivergent({&lane}));
     for(auto attr:{IR::Attribute::GlobalInvocationId,IR::Attribute::LocalInvocationId,

@@ -23,6 +23,16 @@ inline bool IsWorkgroupDivergent(const IR::U1& condition) {
     return IR::BreadthFirstSearch(condition.Inst(),
         [](const IR::Inst* inst) -> std::optional<bool> {
             if (inst->GetOpcode() == IR::Opcode::LaneId) return true;
+            // Phi operands alone do not encode the control dependency selecting
+            // their incoming edge. Different constants can therefore vary per
+            // invocation even when no operand depends on a lane ID.
+            // Until edge uniformity is proven, reject distinct incoming values.
+            if (inst->GetOpcode() == IR::Opcode::Phi && inst->NumArgs() > 1) {
+                const auto first = inst->Arg(0);
+                for (size_t i = 1; i < inst->NumArgs(); ++i) {
+                    if (inst->Arg(i) != first) return true;
+                }
+            }
             if (inst->GetOpcode() == IR::Opcode::GetAttributeU32 &&
                 IsInvocationVaryingAttribute(inst->Arg(0).Attribute())) return true;
             return std::nullopt;
