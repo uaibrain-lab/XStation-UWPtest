@@ -207,16 +207,17 @@ static ABI int32_t save_terminate(void) {
 static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32_t mode, MountResult *result) {
     if (!initialized) return ERR_NOT_INITIALIZED;
     if (user<0) return ERR_INVALID_USER;
-    if (!dir || !result || !valid_name(dir->data,sizeof(dir->data))) return ERR_PARAMETER;
+    if (!dir || !result || !valid_name(dir->data,sizeof(dir->data)) ||
+        (title && !valid_name(title,10))) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
     root(user,title,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir->data);
+    pthread_mutex_lock(&lock);
     struct stat st;
     int exists=!stat(host,&st) && S_ISDIR(st.st_mode);
-    if ((mode & MODE_CREATE) && exists) return ERR_EXISTS;
-    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) return ERR_NOT_FOUND;
-    pthread_mutex_lock(&lock);
+    if ((mode & MODE_CREATE) && exists) {pthread_mutex_unlock(&lock);return ERR_EXISTS;}
+    if (!(mode & (MODE_CREATE|MODE_CREATE2)) && !exists) {pthread_mutex_unlock(&lock);return ERR_NOT_FOUND;}
     int slot=-1;
     for (int i=0;i<SLOTS;++i) {
         if (slots[i].used && !strcmp(slots[i].host,host)) { pthread_mutex_unlock(&lock); return ERR_BAD_MOUNTED; }
@@ -301,32 +302,70 @@ bad:
     pthread_mutex_unlock(&lock);
     return ERR_PARAMETER;
 }
+/* Icon metadata is independent of memory.dat, but each replacement must
+ * preserve the old icon on failure. Validate the actual payload, not capacity. */
+static int icon_valid(const Icon *icon) {
+    return icon && icon->buffer && icon->data_size<=icon->buffer_size &&
+           icon->data_size<=SIZE_MAX;
+}
+static int32_t write_icon_locked(const char *meta,const Icon *icon) {
+    if(!icon_valid(icon))return ERR_PARAMETER;
+    char path[768],temp[784];
+    int n=snprintf(path,sizeof(path),"%s/icon0.png",meta);
+    if(n<0||(size_t)n>=sizeof(path))return ERR_INTERNAL;
+    n=snprintf(temp,sizeof(temp),"%s.tmp",path);
+    if(n<0||(size_t)n>=sizeof(temp))return ERR_INTERNAL;
+    FILE *f=fopen(temp,"wb");
+    if(!f)return ERR_INTERNAL;
+    size_t bytes=(size_t)icon->data_size;
+    if(bytes)runtime_memory_pager_pin(icon->buffer,bytes,1);
+    int failed=fwrite(icon->buffer,1,bytes,f)!=bytes;
+    if(bytes)runtime_memory_pager_pin(icon->buffer,bytes,-1);
+    if(!failed&&save_flush(f))failed=1;
+    if(fclose(f))failed=1;
+    if(!failed){
+#ifdef _WIN32
+        if(!MoveFileExA(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))failed=1;
+#else
+        if(rename(temp,path))failed=1;
+#endif
+    }
+    if(failed){remove(temp);return ERR_INTERNAL;}
+    return 0;
+}
 static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!icon || !icon->buffer) return ERR_PARAMETER;
+    if (!icon_valid(icon)) return ERR_PARAMETER;
     pthread_mutex_lock(&lock);
     int slot=slot_of(point);
-    int32_t r=ERR_NOT_MOUNTED;
-    if (slot>=0) {
-        char path[700]; snprintf(path,sizeof(path),"%s/icon0.png",slots[slot].meta);
-        FILE *f=fopen(path,"wb");
-        r=f && fwrite(icon->buffer,1,icon->data_size,f)==icon->data_size ? 0 : ERR_INTERNAL;
-        if (f) fclose(f);
-    }
+    int32_t r=slot>=0?write_icon_locked(slots[slot].meta,icon):ERR_NOT_MOUNTED;
     pthread_mutex_unlock(&lock);
     return r;
 }
 static ABI int32_t save_delete(const Delete *d) {
     if (!initialized) return ERR_NOT_INITIALIZED;
-    if (!d || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data))) return ERR_PARAMETER;
+    if (!d || d->user<0 || !d->dir || !valid_name(d->dir->data,sizeof(d->dir->data)) ||
+        (d->title && !valid_name(d->title->data,sizeof(d->title->data)))) return ERR_PARAMETER;
     char base[600], host[640], meta[680];
+    pthread_mutex_lock(&lock);
     root(d->user,d->title ? d->title->data : NULL,base,sizeof(base));
     snprintf(host,sizeof(host),"%s/%s",base,d->dir->data);
     snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,d->dir->data);
+    for(int i=0;i<SLOTS;++i){
+        if(slots[i].used&&!strcmp(slots[i].host,host)){
+            pthread_mutex_unlock(&lock);return ERR_BAD_MOUNTED;
+        }
+    }
     struct stat st;
-    if (stat(host,&st)) return ERR_NOT_FOUND;
+    if (stat(host,&st)) {
+        int32_t r=errno==ENOENT?ERR_NOT_FOUND:ERR_INTERNAL;
+        pthread_mutex_unlock(&lock);return r;
+    }
     remove_tree(host);
+    if(!stat(host,&st)||errno!=ENOENT){pthread_mutex_unlock(&lock);return ERR_INTERNAL;}
     remove_tree(meta);
+    if(!stat(meta,&st)||errno!=ENOENT){pthread_mutex_unlock(&lock);return ERR_INTERNAL;}
+    pthread_mutex_unlock(&lock);
     printf("Runtime: save data '%s' deleted\n",d->dir->data);
     return 0;
 }
@@ -568,23 +607,13 @@ static ABI int32_t memory_get2(const MemoryGet2 *g) {
     return r;
 }
 static ABI int32_t memory_set2(const MemorySet2 *s) {
-    if (!s || s->count>1024) return ERR_PARAMETER;
+    if (!s || s->count>1024 || (s->icon&&!icon_valid(s->icon))) return ERR_PARAMETER;
     if (!initialized) return ERR_NOT_INITIALIZED;
     pthread_mutex_lock(&lock);
     int32_t r=(!memory_size||s->user!=memory_user)?ERR_MEMORY_NOT_READY:0;
     if(!r&&s->data)r=memory_write_batch_locked(s->user,s->data,s->count?s->count:1);
     if(!r&&s->param&&write_param(memory_meta,s->param))r=ERR_INTERNAL;
-    if(!r&&s->icon){
-        const Icon *icon=s->icon;
-        if(!icon->buffer||icon->buffer_size>SIZE_MAX)r=ERR_PARAMETER;
-        else{
-            char path[720];snprintf(path,sizeof(path),"%s/icon0.png",memory_meta);
-            FILE *f=fopen(path,"wb");
-            if(!f)r=ERR_INTERNAL;
-            else{if(fwrite(icon->buffer,1,(size_t)icon->buffer_size,f)!=icon->buffer_size||save_flush(f))r=ERR_INTERNAL;
-                if(fclose(f))r=ERR_INTERNAL;}
-        }
-    }
+    if(!r&&s->icon)r=write_icon_locked(memory_meta,s->icon);
     pthread_mutex_unlock(&lock);
     return r;
 }
