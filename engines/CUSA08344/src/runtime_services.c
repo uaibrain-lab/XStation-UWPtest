@@ -144,7 +144,7 @@ static void quit_game(void) {
 }
 static int quit_ready(void) { return quit_armed && time(NULL)-quit_armed<120; }
 void runtime_quit_on_open(const char *guest) {
-    if (!quit_armed || !guest || !strstr(guest,"/menu/logo_")) return;
+    if (!guest || !strstr(guest,"/menu/logo_")) return;
     pthread_mutex_lock(&quit_lock);
     if (quit_ready()) {
         quit_armed=0;
@@ -164,7 +164,12 @@ static ABI int32_t launch_browser(const char *url, intptr_t arg) {
     if (url && !strcmp(url,"bb:b")) return runtime_rebirth();
     if (url && !strcmp(url,"bb:f")) return runtime_rebirth_free_level((int)arg);
     if (url && !strcmp(url,"bb:q")) { quit_game(); return 0; }
-    if (url && !strcmp(url,"bb:p")) { quit_pending=1; return 0; }
+    if (url && !strcmp(url,"bb:p")) {
+        pthread_mutex_lock(&quit_lock);
+        quit_pending=1;
+        pthread_mutex_unlock(&quit_lock);
+        return 0;
+    }
     if (url && !strcmp(url,"bb:d")) {
         pthread_mutex_lock(&quit_lock);
         const int armed=quit_pending;
@@ -175,9 +180,12 @@ static ABI int32_t launch_browser(const char *url, intptr_t arg) {
     }
     if (url && !strcmp(url,"bb:t")) {
         pthread_mutex_lock(&quit_lock);
-        if (quit_ready() || quit_waiting) quit_game();
+        if (quit_ready() || quit_waiting) {
+            /* The title can be built before asynchronous saves unmount. */
+            if (runtime_savedata_mounted()) quit_waiting=1;
+            else { quit_waiting=0; quit_game(); }
+        }
         quit_armed=0;
-        quit_waiting=0;
         pthread_mutex_unlock(&quit_lock);
         return 0;
     }
