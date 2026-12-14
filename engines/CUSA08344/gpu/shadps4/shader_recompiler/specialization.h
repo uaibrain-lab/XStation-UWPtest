@@ -75,6 +75,10 @@ struct SamplerSpecialization {
     u8 integer_fetch_point_clamp : 1;
     u8 integer_fetch_clamp_x{};
     u8 integer_fetch_clamp_y{};
+    u8 integer_fetch_mip_filter{};
+    u16 integer_fetch_min_lod{};
+    u16 integer_fetch_max_lod{};
+    u16 integer_fetch_lod_bias{};
 
     bool operator==(const SamplerSpecialization&) const = default;
 };
@@ -187,6 +191,10 @@ struct StageSpecialization {
                          // Include both axes so material changes cannot reuse the wrong module.
                          spec.integer_fetch_clamp_x = integer_fetch_stage ? static_cast<u8>(sharp.clamp_x.Value()) : 0;
                          spec.integer_fetch_clamp_y = integer_fetch_stage ? static_cast<u8>(sharp.clamp_y.Value()) : 0;
+                         spec.integer_fetch_mip_filter = integer_fetch_stage ? static_cast<u8>(sharp.mip_filter.Value()) : 0;
+                         spec.integer_fetch_min_lod = integer_fetch_stage ? static_cast<u16>(sharp.min_lod.Value()) : 0;
+                         spec.integer_fetch_max_lod = integer_fetch_stage ? static_cast<u16>(sharp.max_lod.Value()) : 0;
+                         spec.integer_fetch_lod_bias = integer_fetch_stage ? static_cast<u16>(sharp.lod_bias.Value()) : 0;
                          spec.integer_fetch_point_clamp =
                              IntegerFetchProgram(info_.pgm_hash) &&
                              sharp.clamp_x.Value()==AmdGpu::ClampMode::ClampLastTexel &&

@@ -99,11 +99,19 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
         ctx.OpUMax(ctx.U32[1], levels, ctx.u32_one_value), ctx.u32_one_value);
     const Id safe_lod = ctx.OpSelect(ctx.F32[1], ctx.OpIsNan(ctx.U1[1], lod_f),
                                       ctx.f32_zero_value, lod_f);
-    const Id lod = ctx.OpConvertFToU(ctx.U32[1], ctx.OpFClamp(ctx.F32[1], safe_lod,
-        ctx.f32_zero_value, ctx.OpConvertUToF(ctx.F32[1], last_level)));
+    const auto sampler = ctx.info.samplers[handle >> 16].GetSharp(ctx.info);
+    const Id last_f = ctx.OpConvertUToF(ctx.F32[1], last_level);
+    const Id max_lod = ctx.OpFMin(ctx.F32[1], last_f, ctx.ConstF32(sampler.MaxLod()));
+    const Id min_lod = ctx.OpFMin(ctx.F32[1], max_lod, ctx.ConstF32(sampler.MinLod()));
+    const Id bounded_lod = ctx.OpFClamp(ctx.F32[1], safe_lod, min_lod, max_lod);
+    // Integer formats cannot blend between mip levels. Use the nearest level.
+    const Id rounded_lod = ctx.OpFloor(ctx.F32[1],
+        ctx.OpFAdd(ctx.F32[1], bounded_lod, ctx.ConstF32(0.5f)));
+    const Id lod = sampler.mip_filter.Value() == AmdGpu::MipFilter::None
+        ? ctx.u32_zero_value : ctx.OpConvertFToU(ctx.U32[1],
+            ctx.OpFClamp(ctx.F32[1], rounded_lod, ctx.f32_zero_value, last_f));
     const Id size = ctx.OpImageQuerySizeLod(ctx.U32[2], image, lod);
     const Id size_f = ctx.OpConvertUToF(ctx.F32[2], size);
-    const auto sampler = ctx.info.samplers[handle >> 16].GetSharp(ctx.info);
     const Id offsets = offset.IsEmpty()
         ? ctx.ConstantNull(ctx.S32[2]) : ctx.OpBitcast(ctx.S32[2], ctx.Def(offset));
     const auto axis = [&](u32 component, AmdGpu::ClampMode mode) {
@@ -145,6 +153,26 @@ static Id IntegerFetch(EmitContext& ctx, u32 handle, Id coords, Id lod_f, const 
     return ctx.OpBitcast(ctx.F32[4], sampled);
 }
 
+// Convert normalized derivatives to texel-space footprint, then choose a
+// mip from log2(max(length(dx), length(dy))). No sampled-image operation
+// is needed to determine LOD for integer formats on Dozen.
+static Id IntegerGradientLod(EmitContext& ctx, u32 handle, Id dx, Id dy) {
+    const auto& texture = ctx.images[handle & 0xFFFF];
+    const Id image = ctx.OpLoad(texture.image_type, texture.id);
+    ctx.AddCapability(spv::Capability::ImageQuery);
+    const Id dimensions = ctx.OpConvertUToF(ctx.F32[2],
+        ctx.OpImageQuerySizeLod(ctx.U32[2], image, ctx.u32_zero_value));
+    const auto length_squared = [&](Id derivative) {
+        const Id scaled = ctx.OpFMul(ctx.F32[2], derivative, dimensions);
+        const Id square = ctx.OpFMul(ctx.F32[2], scaled, scaled);
+        return ctx.OpFAdd(ctx.F32[1], ctx.OpCompositeExtract(ctx.F32[1], square, 0u),
+                         ctx.OpCompositeExtract(ctx.F32[1], square, 1u));
+    };
+    const Id rho2 = ctx.OpFMax(ctx.F32[1], length_squared(dx), length_squared(dy));
+    const Id positive = ctx.OpFMax(ctx.F32[1], rho2, ctx.ConstF32(1.17549435e-38f));
+    return ctx.OpFMul(ctx.F32[1], ctx.OpLog2(ctx.F32[1], positive), ctx.ConstF32(0.5f));
+}
+
 Id EmitImageHandle(EmitContext& ctx, Id, Id) {
     UNREACHABLE_MSG("Unreachable instruction");
 }
@@ -174,7 +202,17 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
     }
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
     if (IntegerSampleAsFetch(ctx, handle)) {
-        return IntegerFetch(ctx, handle, coords, ctx.f32_zero_value, offset);
+        Id lod = ctx.f32_zero_value;
+        if (ctx.sw_stage == SwStage::Fragment) {
+            lod = IntegerGradientLod(ctx, handle, ctx.OpDPdx(ctx.F32[2], coords),
+                                     ctx.OpDPdy(ctx.F32[2], coords));
+            const auto sampler = ctx.info.samplers[handle >> 16].GetSharp(ctx.info);
+            lod = ctx.OpFAdd(ctx.F32[1], lod, ctx.ConstF32(sampler.LodBias()));
+            if (Sirit::ValidId(bias)) lod = ctx.OpFAdd(ctx.F32[1], lod, bias);
+        } else if (Sirit::ValidId(bias)) {
+            lod = bias;
+        }
+        return IntegerFetch(ctx, handle, coords, lod, offset);
     }
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
@@ -315,6 +353,14 @@ Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
                      Id derivatives_dy, const IR::Value& offset, Id extra) {
     if (ctx.IsNullImage(handle)) return ctx.ConstantNull(ctx.F32[4]);
+    const auto flags = inst->Flags<IR::TextureInstInfo>();
+    if (!flags.is_depth && IntegerSampleAsFetch(ctx, handle)) {
+        Id lod = IntegerGradientLod(ctx, handle, derivatives_dx, derivatives_dy);
+        if (flags.has_lod_clamp) {
+            lod = ctx.OpFMax(ctx.F32[1], lod, ctx.OpCompositeExtract(ctx.F32[1], extra, 0u));
+        }
+        return IntegerFetch(ctx, handle, coords, lod, offset);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id image = ctx.OpLoad(texture.image_type, texture.id);
     const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
