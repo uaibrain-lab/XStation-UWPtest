@@ -22,7 +22,20 @@ inline bool IsWorkgroupDivergent(const IR::U1& condition) {
     if (condition.IsImmediate()) return false;
     return IR::BreadthFirstSearch(condition.Inst(),
         [](const IR::Inst* inst) -> std::optional<bool> {
-            if (inst->GetOpcode() == IR::Opcode::LaneId) return true;
+            // Subgroup results need not agree across the two hardware waves
+            // of a GCN workgroup, even with uniform explicit operands.
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::LaneId:
+            case IR::Opcode::Ballot:
+            case IR::Opcode::GroupAny:
+            case IR::Opcode::ReadFirstLane:
+            case IR::Opcode::ReadLane:
+            case IR::Opcode::WaveMaxU32:
+            case IR::Opcode::InverseBallot:
+                return true;
+            default:
+                break;
+            }
             // Phi operands alone do not encode the control dependency selecting
             // their incoming edge. Different constants can therefore vary per
             // invocation even when no operand depends on a lane ID.

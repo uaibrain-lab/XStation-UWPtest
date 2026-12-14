@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <vector>
 namespace Shader::IR {
 enum class Attribute {GlobalInvocationId,LocalInvocationId,LocalInvocationIndex,SubgroupLtMask,WorkgroupId,WorkgroupIndex};
-enum class Opcode {LaneId,GetAttributeU32,Other,Phi};
+enum class Opcode {LaneId,GetAttributeU32,Other,Phi,Ballot,GroupAny,ReadFirstLane,ReadLane,WaveMaxU32,InverseBallot};
 struct Inst {
     Opcode op; Attribute attr{}; const Inst* child{};
     Opcode GetOpcode() const{return op;}
@@ -59,6 +59,12 @@ int main(){
     assert(IsWorkgroupDivergent({&phi}));
     assert(IsWorkgroupDivergent({&phi_use}));
     assert(!IsWorkgroupDivergent({&phi_same}));
+    for(auto op:{IR::Opcode::Ballot,IR::Opcode::GroupAny,IR::Opcode::ReadFirstLane,IR::Opcode::ReadLane,IR::Opcode::WaveMaxU32,IR::Opcode::InverseBallot}){
+        const IR::Inst subgroup{op};
+        const IR::Inst expression{IR::Opcode::Other,{},&subgroup};
+        assert(IsWorkgroupDivergent({&subgroup}));
+        assert(IsWorkgroupDivergent({&expression}));
+    }
     const IR::Inst lane{IR::Opcode::LaneId};
     assert(IsWorkgroupDivergent({&lane}));
     for(auto attr:{IR::Attribute::GlobalInvocationId,IR::Attribute::LocalInvocationId,
