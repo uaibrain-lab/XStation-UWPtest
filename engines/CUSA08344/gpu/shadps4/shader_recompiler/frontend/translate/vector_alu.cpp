@@ -738,6 +738,44 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_MUL_HI_U32(true, inst);
     case Opcode::V_MAD_U64_U32:
         return V_MAD_U64_U32(inst);
+    case Opcode::V_MAD_I64_I32: {
+        const IR::U32 a{GetSrc(inst.src[0])}, b{GetSrc(inst.src[1])};
+        const IR::U64 c{GetSrc64(inst.src[2])};
+        const IR::U64 product{ir.IMul(ir.SConvert(64, a), ir.SConvert(64, b))};
+        const IR::U64 sum{ir.IAdd(product, c)};
+        const IR::U64 sign{ir.Imm64(u64{0x8000000000000000ull})};
+        const IR::U1 overflow = ir.INotEqual(
+            ir.BitwiseAnd(ir.BitwiseAnd(ir.BitwiseNot(ir.BitwiseXor(product, c)),
+                                       ir.BitwiseXor(product, sum)), sign), ir.Imm64(u64{0}));
+        SetDst64(inst.dst[0], sum);
+        SetCarryOut(inst, overflow);
+        return;
+    }
+    case Opcode::V_SUB_CO_U32:
+        return V_SUB_I32(inst);
+    case Opcode::V_ADD_NC_U16:
+    case Opcode::V_ADD_NC_I16:
+    case Opcode::V_SUB_NC_I16: {
+        const auto a = GetSrc16<IR::U32>(inst.src[0]);
+        const auto b = GetSrc16<IR::U32>(inst.src[1]);
+        if (inst.opcode == Opcode::V_ADD_NC_U16) {
+            SetDst16(inst.dst[0], ir.IAdd(a, b));
+        } else {
+            const auto x = GetSrc16<IR::U32, true>(inst.src[0]);
+            const auto y = GetSrc16<IR::U32, true>(inst.src[1]);
+            const IR::U32 result = inst.opcode == Opcode::V_SUB_NC_I16
+                ? IR::U32{ir.ISub(x, y)} : IR::U32{ir.IAdd(x, y)};
+            SetDst16<true>(inst.dst[0], result);
+        }
+        return;
+    }
+    case Opcode::V_MAD_I16: {
+        const auto a = GetSrc16<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrc16<IR::U32, true>(inst.src[1]);
+        const auto c = GetSrc16<IR::U32, true>(inst.src[2]);
+        SetDst16<true>(inst.dst[0], ir.IAdd(ir.IMul(a, b), c));
+        return;
+    }
     case Opcode::V_LSHRREV_B16:
         return V_LSHRREV_B16(inst);
     case Opcode::V_ASHRREV_I16:
@@ -778,6 +816,15 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
         return V_PK_LSHLREV_B16(inst);
     case Opcode::V_PK_MAD_U16:
         return V_PK_MAD_U16(inst);
+    case Opcode::V_PK_MAD_I16: {
+        const auto a = GetSrcPk<IR::U32, true>(inst.src[0]);
+        const auto b = GetSrcPk<IR::U32, true>(inst.src[1]);
+        const auto c = GetSrcPk<IR::U32, true>(inst.src[2]);
+        const IR::U32 lo{ir.IAdd(ir.IMul(a.first, b.first), c.first)};
+        const IR::U32 hi{ir.IAdd(ir.IMul(a.second, b.second), c.second)};
+        SetDstPk<IR::U32, true>(inst.dst[0], {lo, hi});
+        return;
+    }
     case Opcode::V_PK_ADD_U16:
         return V_PK_ADD_U16(inst);
     case Opcode::V_PK_SUB_U16:
@@ -1751,15 +1798,12 @@ void Translator::V_CUBEMA_F32(const GcnInst& inst) {
 
 void Translator::V_BFE_U32(bool is_signed, const GcnInst& inst) {
     const IR::U32 src0{GetSrc(inst.src[0])};
-    IR::U32 src1{GetSrc(inst.src[1])};
-    IR::U32 src2{GetSrc(inst.src[2])};
-    if (!src1.IsImmediate()) {
-        src1 = ir.BitwiseAnd(src1, ir.Imm32(0x1F));
-    }
-    if (!src2.IsImmediate()) {
-        src2 = ir.BitwiseAnd(src2, ir.Imm32(0x1F));
-    }
-    SetDst(inst.dst[0], ir.BitFieldExtract(src0, src1, src2, is_signed));
+    const IR::U32 offset{ir.BitwiseAnd(GetSrc(inst.src[1]), ir.Imm32(31u))};
+    const IR::U32 width{ir.BitwiseAnd(GetSrc(inst.src[2]), ir.Imm32(31u))};
+    // SPIR-V bitfield extraction is undefined when offset + width exceeds 32.
+    // GCN instead extracts through the top bit of the source register.
+    const IR::U32 count{ir.UMin(width, ir.ISub(ir.Imm32(32u), offset))};
+    SetDst(inst.dst[0], ir.BitFieldExtract(src0, offset, count, is_signed));
 }
 
 void Translator::V_BFI_B32(const GcnInst& inst) {
@@ -1948,15 +1992,9 @@ void Translator::V_MAD_U64_U32(const GcnInst& inst) {
 
     SetDst64(inst.dst[0], sum_result);
 
-    const IR::U1 less_src0 = ir.ILessThan(sum_result, mul_result, false);
-    const IR::U1 less_src1 = ir.ILessThan(sum_result, src2, false);
-    const IR::U1 did_overflow = ir.LogicalOr(less_src0, less_src1);
-
-    const auto unpacked = ir.UnpackUint2x32(ir.Ballot(did_overflow));
-    const IR::U32 lo{ir.CompositeExtract(unpacked, 0U)};
-    const IR::U32 hi{ir.CompositeExtract(unpacked, 1U)};
-    ir.SetVccLo(lo);
-    ir.SetVccHi(hi);
+    const IR::U1 did_overflow = ir.ILessThan(sum_result, mul_result, false);
+    // VOP3b can select a scalar pair other than VCC.
+    SetCarryOut(inst, did_overflow);
 }
 
 void Translator::V_LSHLREV_B16(const GcnInst& inst) {
