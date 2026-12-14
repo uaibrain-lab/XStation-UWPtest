@@ -45,6 +45,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_cached_shader.py
       - name: Detroit Vulkan subgroup stage regression
         run: python3 engines/CUSA08344/tests/test_detroit_subgroup_policy.py
+      - name: Detroit workgroup divergence regression
+        run: python3 engines/CUSA08344/tests/test_detroit_workgroup_divergence.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

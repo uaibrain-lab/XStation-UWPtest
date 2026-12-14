@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Compile the actual divergence classifier with a minimal IR graph and test both call sites."""
+from pathlib import Path
+import os, subprocess, tempfile
+gpu=Path(__file__).resolve().parents[1]/'gpu/shadps4'
+base=gpu/'shader_recompiler/ir/passes'
+wave=(base/'lower_wave64_pass.cpp').read_text()
+lds=(base/'shared_memory_barrier_pass.cpp').read_text()
+assert 'IsWorkgroupDivergent(node.data.if_node.cond)' in wave
+assert 'IsWorkgroupDivergent(node.data.repeat.cond)' in lds
+assert 'IsWorkgroupDivergent(node.data.break_node.cond)' in lds
+assert 'IsWorkgroupDivergent(cond)' in lds
+assert "return env && env[0] == '1';" in lds
+assert 'ShaderBinaryVersion = 51u;' in (gpu/'video_core/renderer_vulkan/vk_pipeline_serialization.cpp').read_text()
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp);stub=p/'shader_recompiler/ir';stub.mkdir(parents=True)
+    (stub/'breadth_first_search.h').write_text(r'''
+#pragma once
+#include <optional>
+#include <vector>
+namespace Shader::IR {
+enum class Attribute {GlobalInvocationId,LocalInvocationId,LocalInvocationIndex,SubgroupLtMask,WorkgroupId,WorkgroupIndex};
+enum class Opcode {LaneId,GetAttributeU32,Other};
+struct Inst {
+    Opcode op; Attribute attr{}; const Inst* child{};
+    Opcode GetOpcode() const{return op;}
+    struct ArgValue { IR::Attribute attr; IR::Attribute Attribute() const{return attr;} };
+    ArgValue Arg(int) const{return {attr};}
+};
+struct U1 {
+    const IR::Inst* i{};
+    bool IsImmediate() const{return !i;}
+    const IR::Inst* Inst() const{return i;}
+};
+template<class P> std::optional<bool> BreadthFirstSearch(const Inst* i,P p){
+    for(;i;i=i->child){if(auto result=p(i))return result;}return std::nullopt;
+}
+}
+''')
+    c=p/'test.cpp';exe=p/'test'
+    c.write_text(r'''
+#include "shader_recompiler/ir/passes/workgroup_divergence.h"
+#include <cassert>
+using namespace Shader;
+using namespace Shader::Optimization;
+int main(){
+    assert(!IsWorkgroupDivergent(IR::U1{}));
+    const IR::Inst lane{IR::Opcode::LaneId};
+    assert(IsWorkgroupDivergent({&lane}));
+    for(auto attr:{IR::Attribute::GlobalInvocationId,IR::Attribute::LocalInvocationId,
+                   IR::Attribute::LocalInvocationIndex,IR::Attribute::SubgroupLtMask}){
+        const IR::Inst leaf{IR::Opcode::GetAttributeU32,attr};
+        const IR::Inst expression{IR::Opcode::Other,{},&leaf};
+        assert(IsWorkgroupDivergent({&expression}));
+    }
+    for(auto attr:{IR::Attribute::WorkgroupId,IR::Attribute::WorkgroupIndex}){
+        const IR::Inst leaf{IR::Opcode::GetAttributeU32,attr};
+        assert(!IsWorkgroupDivergent({&leaf}));
+    }
+}
+''')
+    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-I',str(p),'-I',str(gpu),str(c),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
+print('PASS: lane/local/global index divergence, uniform workgroup IDs and both pass guards')

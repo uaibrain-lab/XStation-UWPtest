@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <unordered_set>
 #include "shader_recompiler/ir/breadth_first_search.h"
+#include "shader_recompiler/ir/passes/workgroup_divergence.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
@@ -64,22 +65,12 @@ static void EmitBarrierAtBlockStart(IR::Block* block) {
     ir.Barrier();
 }
 
-static bool IsDivergent(const IR::U1& cond) {
-    return IR::BreadthFirstSearch(cond, [](IR::Inst* inst) -> std::optional<bool> {
-               if (inst->GetOpcode() == IR::Opcode::GetAttributeU32 &&
-                   inst->Arg(0).Attribute() == IR::Attribute::LocalInvocationId) {
-                   return true;
-               }
-               return std::nullopt;
-           }) == true;
-}
-
 // Inserts a barrier after divergent conditional blocks to avoid undefined
 // behavior when some threads write and others read from shared memory.
 static void EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
                                     NodeSet& divergence_end, u32& divergence_depth) {
     const IR::U1 cond = data.if_node.cond;
-    if (IsDivergent(cond)) {
+    if (IsWorkgroupDivergent(cond)) {
         if (divergence_depth == 0) {
             EmitBarrierAtBlockStart(data.if_node.merge);
         }
@@ -95,12 +86,12 @@ static NodeSet FindDivergentLoops(const IR::AbstractSyntaxList& syntax_list) {
     for (const IR::AbstractSyntaxNode& node : syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Repeat:
-            if (IsDivergent(node.data.repeat.cond)) {
+            if (IsWorkgroupDivergent(node.data.repeat.cond)) {
                 divergent_loops.emplace(node.data.repeat.merge);
             }
             break;
         case IR::AbstractSyntaxNode::Type::Break:
-            if (IsDivergent(node.data.break_node.cond)) {
+            if (IsWorkgroupDivergent(node.data.break_node.cond)) {
                 divergent_loops.emplace(node.data.break_node.merge);
             }
             break;
@@ -139,10 +130,10 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     // exited invocations do not hold a workgroup barrier back (NVIDIA, AMD). Without barriers
     // inside it, the second 32-lane half read the variants' list bases from shared memory
     // before the first half wrote them: 11,519 tiles missing from the lighting's tile lists and
-    // 7,301 listed twice (the checkerboard). BB_LDS_TAIL_IF=0: off.
+    // 7,301 listed twice (the checkerboard). BB_LDS_TAIL_IF=1: opt-in legacy experiment.
     static const bool tail_if_on = [] {
         const char* env = std::getenv("BB_LDS_TAIL_IF");
-        return !(env && env[0] == '0');
+        return env && env[0] == '1';
     }();
     const auto is_tail_if = [&](size_t index) {
         const IR::Block* merge = program.syntax_list[index].data.if_node.merge;
@@ -175,7 +166,7 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         // Check if branch depth is zero, we don't want to insert barrier in potentially divergent
         // code.
         if (node.type == Type::If) {
-            if (tail_if_on && divergence_depth == 0 && IsDivergent(node.data.if_node.cond) &&
+            if (tail_if_on && divergence_depth == 0 && IsWorkgroupDivergent(node.data.if_node.cond) &&
                 is_tail_if(index)) {
                 continue;
             }
