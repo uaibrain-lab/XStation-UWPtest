@@ -177,10 +177,14 @@ static int32_t a3d_enqueue(A3dPort *p,A3dQueue *q,uint32_t channels,uint32_t for
     if(q->tail)q->tail->next=f;else q->head=f;
     q->tail=f;++q->count;return 0;
 }
-static void a3d_mix_one(A3dPort *p,A3dQueue *q,float gain) {
+/* Peek while mixing; consume only after the output sink accepts the quantum. */
+static void a3d_mix_one(A3dPort *p,const A3dQueue *q,float gain) {
+    const A3dFrame *f=q->head;if(!f)return;
+    for(size_t i=0;i<(size_t)p->granularity*2;++i)p->mix[i]+=f->pcm[i]*gain;
+}
+static void a3d_consume_one(A3dQueue *q) {
     A3dFrame *f=q->head;if(!f)return;
     q->head=f->next;if(!q->head)q->tail=NULL;--q->count;
-    for(size_t i=0;i<(size_t)p->granularity*2;++i)p->mix[i]+=f->pcm[i]*gain;
     free(f);
 }
 static void a3d_drain(A3dPort *p) {
@@ -319,14 +323,22 @@ static ABI int32_t a3d_port_advance(uint32_t id) {
         for(uint32_t i=0;i<p->max_objects;++i){
             A3dObject *o=&p->objects[i];if(!o->id)continue;
             a3d_mix_one(p,&o->pcm,o->gain);
-            if(o->retired&&!o->pcm.count)memset(o,0,sizeof(*o));
         }
         for(uint32_t i=0;i<p->granularity*2;++i){
             float v=p->mix[i];p->mix[i]=!isfinite(v)?0.f:v>1.f?1.f:v<-1.f?-1.f:v;
         }
         if(p->stream&&!SDL_PutAudioStreamData(p->stream,p->mix,bytes)){
             fprintf(stderr,"Detroit Audio3d: PCM submit failed: %s\n",SDL_GetError());r=A3D_OUT_OF_RESOURCES;
-        }else ++p->queued;
+        }else{
+            a3d_consume_one(&p->bed);
+            for(uint32_t i=0;i<p->max_objects;++i){
+                A3dObject *o=&p->objects[i];if(!o->id)continue;
+                a3d_consume_one(&o->pcm);
+                if(o->retired&&!o->pcm.count)memset(o,0,sizeof(*o));
+            }
+            if(!p->queued)p->drained_at=now_ns();
+            ++p->queued;
+        }
     }
     pthread_mutex_unlock(&p->lock);return r;
 }
