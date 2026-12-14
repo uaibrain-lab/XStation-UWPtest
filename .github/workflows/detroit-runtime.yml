@@ -43,6 +43,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_gpu_allocation.py
       - name: Detroit cached shader rejection regression
         run: python3 engines/CUSA08344/tests/test_detroit_cached_shader.py
+      - name: Detroit Vulkan subgroup stage regression
+        run: python3 engines/CUSA08344/tests/test_detroit_subgroup_policy.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

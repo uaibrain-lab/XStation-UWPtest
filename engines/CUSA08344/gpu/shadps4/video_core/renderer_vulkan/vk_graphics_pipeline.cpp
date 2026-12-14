@@ -389,7 +389,7 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
         .requiredSubgroupSize = 64,
     };
     for (auto& stage : shader_stages) {
-        stage.pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr;
+        stage.pNext = instance.IsSubgroupSize64Supported(stage.stage) ? &subgroup_size_ci : nullptr;
     }
 
     const auto depth_format =

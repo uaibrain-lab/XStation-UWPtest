@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "video_core/renderer_vulkan/vk_subgroup_policy.h"
+
 #include <span>
 #include <unordered_map>
 
@@ -284,9 +286,17 @@ public:
         return vk12_features.shaderSharedInt64Atomics;
     }
 
-    /// Returns true if the subgroup size can be set to match guest subgroup size
+    /// A required subgroup size is legal only in the driver's advertised stages.
+    bool IsSubgroupSize64Supported(vk::ShaderStageFlagBits stage) const {
+        return CanRequireWave64(vk13_features.subgroupSizeControl, vk13_props.minSubgroupSize,
+                                vk13_props.maxSubgroupSize,
+                                u32(vk13_props.requiredSubgroupSizeStages), u32(stage));
+    }
+
+    /// Diagnostic: at least one stage supports an explicit 64-lane subgroup.
     bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+        return vk13_features.subgroupSizeControl && vk13_props.minSubgroupSize <= 64 &&
+               vk13_props.maxSubgroupSize >= 64 && bool(vk13_props.requiredSubgroupSizeStages);
     }
 
     /// God of War port (2026-11-04): the wave size facts, for the log (Xbox hang hunt).
