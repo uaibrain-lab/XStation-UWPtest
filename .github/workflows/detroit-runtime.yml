@@ -33,6 +33,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_savedata.py
       - name: Detroit save metadata regression
         run: python3 engines/CUSA08344/tests/test_detroit_save_metadata.py
+      - name: Detroit controller rumble regression
+        run: python3 engines/CUSA08344/tests/test_detroit_rumble.py
   runtime:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022

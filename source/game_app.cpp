@@ -67,6 +67,9 @@
 #include "dependency_names.h"
 #include "cxx_imports.h"
 #include "usb_files.h"
+#ifdef XSTATION_DETROIT_STANDALONE
+#include "detroit_rumble.h"
+#endif
 #ifndef XSTATION_DETROIT_STANDALONE
 #include "dashboard.h"
 #include "tlou_assets.h"
@@ -617,6 +620,28 @@ struct App : ApplicationT<App> {
     DispatcherTimer timer{nullptr};
 #ifdef XSTATION_DETROIT_STANDALONE
     DispatcherTimer inputTimer{nullptr};
+    using RumbleState=uint32_t(__cdecl*)();
+    RumbleState readRumble{};
+    DetroitRumbleGate rumbleGate{};
+    Gamepad rumblePad{nullptr};
+    bool rumbleFocused=true,rumbleSuspended=false;
+    void StopRumble() noexcept {
+        if(rumblePad){try { rumblePad.Vibration(GamepadVibration{}); } catch(...) {} }
+        rumbleGate.update(readRumble?readRumble():0,false,false);
+    }
+    void PollRumble(Gamepad const& selected) noexcept {
+        const bool changed=selected!=rumblePad;
+        if(changed){StopRumble();rumblePad=selected;}
+        const uint32_t command=readRumble?readRumble():0;
+        const bool allowed=bool(selected)&&rumbleFocused&&!rumbleSuspended&&!closed&&phase.load()==4;
+        const auto output=rumbleGate.update(command,allowed,changed);
+        if(!selected||!output.apply)return;
+        try {
+            GamepadVibration v{};
+            v.LeftMotor=output.large/255.0;v.RightMotor=output.small/255.0;
+            selected.Vibration(v);
+        } catch(...) {rumbleGate.update(command,false,false);}
+    }
 #endif
 
     std::ofstream memoryLog;
@@ -862,6 +887,9 @@ struct App : ApplicationT<App> {
         BbUwpPad next{0,128,128,128,128,0,0,1,0};
 
         const auto controllers = Gamepad::Gamepads();
+#ifdef XSTATION_DETROIT_STANDALONE
+        PollRumble(controllers.Size()?controllers.GetAt(0):Gamepad{nullptr});
+#endif
 
         static uint32_t previousCount=UINT32_MAX;
         const auto controllerCount=controllers.Size();
@@ -1113,6 +1141,12 @@ struct App : ApplicationT<App> {
             const TlouTextInputHost textHost{sizeof(TlouTextInputHost),1,this,TextBegin,TextPoll};
             if (!setText || setText(&textHost)!=0) throw hresult_error(E_FAIL,L"UWP text dialog registration failed");
         }
+#ifdef XSTATION_DETROIT_STANDALONE
+        if(runtimeModule)readRumble=reinterpret_cast<RumbleState>(GetProcAddress(runtimeModule,"detroit_uwp_rumble_state"));
+        Log(std::string("detroit_rumble_bridge=")+(readRumble?"available":"missing"));
+        Suspending([this](const auto&,const auto&){rumbleSuspended=true;StopRumble();});
+        Resuming([this](const auto&,const auto&){rumbleSuspended=false;});
+#endif
         auto window=Window::Current(); window.Content(root);
 
         window.CoreWindow().KeyDown([this](const auto&,const Windows::UI::Core::KeyEventArgs& e){ Key(e.VirtualKey(),true); });
@@ -1129,11 +1163,19 @@ struct App : ApplicationT<App> {
 
         });
 
-        window.CoreWindow().Closed([this](const auto&,const auto&){ closed=true; });
+        window.CoreWindow().Closed([this](const auto&,const auto&){ closed=true;
+#ifdef XSTATION_DETROIT_STANDALONE
+            StopRumble();
+#endif
+        });
 
         window.CoreWindow().Activated([this](const auto&,const Windows::UI::Core::WindowActivatedEventArgs& e){
 
             if (e.WindowActivationState()==Windows::UI::Core::CoreWindowActivationState::Deactivated) { keys=0; keyboardButtons=0; keyboardPressed=0; }
+#ifdef XSTATION_DETROIT_STANDALONE
+            rumbleFocused=e.WindowActivationState()!=Windows::UI::Core::CoreWindowActivationState::Deactivated;
+            if(!rumbleFocused)StopRumble();
+#endif
 
         });
 
@@ -1274,6 +1316,9 @@ struct App : ApplicationT<App> {
                 Log("uwp194_memory_guard="+std::to_string(guard>>20)+"MiB=true");memoryLog.flush();
                 // XStation (2026-11-13): the dashboard shows this reason at the next launch.
                 { std::ofstream why(localPath+L"\\last-exit-reason.txt",std::ios::trunc); why<<"memory_guard "<<(used>>20)<<' '<<(limit>>20)<<'\n'; }
+ #ifdef XSTATION_DETROIT_STANDALONE
+                StopRumble();
+ #endif
                 Application::Current().Exit();return;
             }
         }

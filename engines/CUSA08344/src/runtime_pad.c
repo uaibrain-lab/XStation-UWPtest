@@ -1072,6 +1072,19 @@ static void sample_report(PadData *out,uint64_t time) {
     *out=latest_report;
 }
 
+/* Optional Detroit UWP rumble bridge; existing BbUwpHost ABI stays unchanged.
+ * Low byte = small/right motor; next byte = large/left motor. Sequence changes
+ * even when the guest repeats an identical command. Writers hold pad lock. */
+static _Atomic(uint32_t) detroit_rumble;
+static void detroit_rumble_set(uint8_t small,uint8_t large) {
+    uint32_t seq=(atomic_load(&detroit_rumble)+0x10000u)&0xffff0000u;
+    atomic_store(&detroit_rumble,seq|((uint32_t)large<<8)|small);
+}
+#ifdef _WIN32
+__declspec(dllexport) uint32_t __cdecl detroit_uwp_rumble_state(void) {
+    return atomic_load(&detroit_rumble);
+}
+#endif
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
 static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const void *param) {
     (void)param;
@@ -1099,6 +1112,7 @@ static ABI int32_t pad_close(int32_t handle) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     pthread_mutex_lock(&lock);
     opened=0; detroit_motion_reset(); hold_after_capture=0; latest_report_valid=0;
+    detroit_rumble_set(0,0);
     pthread_mutex_unlock(&lock); return 0;
 }
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
@@ -1143,8 +1157,11 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
-    SDL_Gamepad *g=current_gamepad();
-    if (g) SDL_RumbleGamepad(g,(uint16_t)(param[0]*257),(uint16_t)(param[1]*257),1000);
+    if(bbgpu_uwp_active())detroit_rumble_set(param[0],param[1]);
+    else {
+        SDL_Gamepad *g=current_gamepad();
+        if (g) SDL_RumbleGamepad(g,(uint16_t)(param[1]*257),(uint16_t)(param[0]*257),1000);
+    }
     pthread_mutex_unlock(&lock);
     return 0;
 }
