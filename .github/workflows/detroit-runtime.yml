@@ -51,6 +51,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_cached_shader.py
       - name: Detroit guest shader failure and retry
         run: python3 engines/CUSA08344/tests/test_detroit_guest_shader.py
+      - name: Detroit 64-bit buffer atomic translation
+        run: python3 engines/CUSA08344/tests/test_detroit_buffer_atomic_x2.py
       - name: Detroit Vulkan subgroup stage regression
         run: python3 engines/CUSA08344/tests/test_detroit_subgroup_policy.py
       - name: Detroit workgroup divergence regression
