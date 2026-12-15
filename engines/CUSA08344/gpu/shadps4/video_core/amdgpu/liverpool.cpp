@@ -636,6 +636,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                    (cblock.ce_count - cblock.de_count) >= diff) {
                 YIELD_CE();
             }
+            task.handle.destroy();
             break;
         }
         case PM4ItOpcode::IndirectBufferConst: {
@@ -1134,6 +1135,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (!said.exchange(true, std::memory_order_relaxed)) {
                     LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION (said once; predicated draws all run)");
                 }
+                task.handle.destroy();
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -1834,6 +1836,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 *queue.read_addr += acb.size();
                 *queue.read_addr %= queue.ring_size_dw;
             }
+            task.handle.destroy();
             break;
         }
 
