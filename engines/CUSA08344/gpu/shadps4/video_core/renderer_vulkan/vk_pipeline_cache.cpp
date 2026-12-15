@@ -1802,3 +1802,20 @@ std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::
     return code;
 }
 } // namespace Vulkan
+
+// Detroit: cumulative skipped GPU work for the UWP host (exported by tlou194_uwp_entry.c).
+// out[0..3] = draws/dispatches without a shader, distinct programs, draws/dispatches without a
+// driver pipeline, distinct pipelines. Returns how many values were written.
+extern "C" uint32_t xstation_gpu_skipped_work(uint64_t* out, uint32_t count) {
+    if (!out) {
+        return 0;
+    }
+    const auto totals = Vulkan::SkippedWork::Global().Snapshot();
+    const uint64_t values[4] = {totals.skips[0], totals.distinct[0], totals.skips[1],
+                                totals.distinct[1]};
+    const uint32_t n = count < 4 ? count : 4;
+    for (uint32_t i = 0; i < n; ++i) {
+        out[i] = values[i];
+    }
+    return n;
+}

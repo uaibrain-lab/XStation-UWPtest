@@ -57,6 +57,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_dozen_int64_atomics.py
       - name: Detroit skipped GPU work accounting
         run: python3 engines/CUSA08344/tests/test_detroit_skipped_work.py
+      - name: Detroit skipped GPU work telemetry wiring
+        run: python3 engines/CUSA08344/tests/test_detroit_skipped_work_telemetry.py
       - name: Detroit Vulkan subgroup stage regression
         run: python3 engines/CUSA08344/tests/test_detroit_subgroup_policy.py
       - name: Detroit workgroup divergence regression
@@ -155,6 +157,9 @@ jobs:
           Get-FileHash $dll -Algorithm SHA256 | Format-List | Out-File out/detroit-sha256.txt
           & "$env:MSYS_ROOT/clang64/bin/llvm-readobj.exe" --file-headers --coff-imports --coff-exports $dll | Out-File out/detroit-pe.txt
           if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
+          if (-not (Select-String -Path out/detroit-pe.txt -Pattern 'xstation_skipped_work' -Quiet)) {
+            throw 'Runtime DLL does not export xstation_skipped_work'
+          }
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4

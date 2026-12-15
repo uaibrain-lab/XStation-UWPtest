@@ -130,6 +130,9 @@ HMODULE LoadEngine(const wchar_t* name) {
 bool dumpRendererProfile{};
 using ShaderWarmupStatus=uint32_t(__cdecl*)(uint64_t*,uint32_t);
 ShaderWarmupStatus shaderWarmupStatus{};
+// XStation: optional runtime export (Detroit); draws/dispatches dropped for a failed shader or pipeline.
+using SkippedWorkStatus=uint32_t(__cdecl*)(uint64_t*,uint32_t);
+SkippedWorkStatus skippedWorkStatus{};
 uint64_t __cdecl ShaderWarmupMemory() noexcept {
     try { return Windows::System::MemoryManager::AppMemoryUsage(); }
     catch (...) { return UINT64_MAX; } // Do not admit more PSOs if charge is unavailable.
@@ -464,6 +467,7 @@ void InitializeRuntime() {
     using ConfigureWarmup=void(__cdecl*)(uint32_t,uint64_t,uint64_t,uint64_t(__cdecl*)());
     const auto configureWarmup=reinterpret_cast<ConfigureWarmup>(GetProcAddress(runtimeModule,"tlou_shader_warmup_configure"));
     shaderWarmupStatus=reinterpret_cast<ShaderWarmupStatus>(GetProcAddress(runtimeModule,"tlou_shader_warmup_status"));
+    skippedWorkStatus=reinterpret_cast<SkippedWorkStatus>(GetProcAddress(runtimeModule,"xstation_skipped_work"));
     if(configureWarmup && shaderWarmupStatus) {
         configureWarmup(0,60000,0,&ShaderWarmupMemory);
         Log("shader_warmup_mode=0; upstream194_pipeline_cache=true");
@@ -1374,7 +1378,19 @@ struct App : ApplicationT<App> {
                     loggedWarmup=true;Log("shader_warmup_complete=true; graphics="+std::to_string(warmup[3])+"; compute="+std::to_string(warmup[4])+"; skipped="+std::to_string(warmup[5])+"; deferred="+std::to_string(warmup[6])+"; elapsed_ms="+std::to_string(warmup[7])+"; reason="+std::to_string(warmup[8]));
                 }
             }
-            memory.Text(label); hud.Text(label+shaderLabel);
+            std::wstring skippedLabel;
+            uint64_t skipped[4]{};
+            if(skippedWorkStatus && skippedWorkStatus(skipped,4)==4){
+                static uint64_t loggedSkips=0;
+                const uint64_t skips=skipped[0]+skipped[2];
+                if(skips) skippedLabel=L" | GPU work skipped: "+std::to_wstring(skips);
+                if(skips!=loggedSkips){
+                    loggedSkips=skips;
+                    Log("gpu_skipped_work shader_skips="+std::to_string(skipped[0])+"; shader_programs="+std::to_string(skipped[1])+
+                        "; driver_skips="+std::to_string(skipped[2])+"; driver_pipelines="+std::to_string(skipped[3])+"; tick_ms="+std::to_string(now));
+                }
+            }
+            memory.Text(label); hud.Text(label+shaderLabel+skippedLabel);
 
             if (phase==2) status.Text(L"Native runtime returned successfully.");
 
