@@ -966,6 +966,32 @@ atomic_overload_ok(struct ntd_context *ctx, unsigned bit_size)
    return true;
 }
 
+/* XStation: PSV0 must flag every resource a 64-bit atomic touches (PSVResourceFlag::
+ * UsedByAtomic64 = 0x1); the validator recomputes it from the module and rejects a
+ * mismatch. Vulkan handles come from load_vulkan_descriptor(vulkan_resource_index(set,
+ * binding)); heap (bindless) handles have no declared resource to flag. */
+#define XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64 0x1u
+static void
+mark_atomic64_uav(struct ntd_context *ctx, nir_src *src)
+{
+   if (ctx->mod.minor_validator < 6)
+      return;
+   nir_intrinsic_instr *index = nir_src_as_intrinsic(*src);
+   if (index && index->intrinsic == nir_intrinsic_load_vulkan_descriptor)
+      index = nir_src_as_intrinsic(index->src[0]);
+   if (!index || index->intrinsic != nir_intrinsic_vulkan_resource_index)
+      return;
+   const unsigned set = nir_intrinsic_desc_set(index);
+   const unsigned binding = nir_intrinsic_binding(index);
+   util_dynarray_foreach(&ctx->resources, struct dxil_resource_v1, res) {
+      if ((res->v0.resource_type == DXIL_RES_UAV_RAW ||
+           res->v0.resource_type == DXIL_RES_UAV_STRUCTURED) &&
+          res->v0.space == set && res->v0.lower_bound <= binding &&
+          binding <= res->v0.upper_bound)
+         res->resource_flags |= XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64;
+   }
+}
+
 static const struct dxil_value *
 emit_atomic_binop(struct ntd_context *ctx,
                   const struct dxil_value *handle,
@@ -4428,6 +4454,8 @@ emit_ssbo_atomic(struct ntd_context *ctx, nir_intrinsic_instr *intr)
       offset, int32_undef, int32_undef
    };
 
+   if (nir_src_bit_size(intr->src[2]) == 64)
+      mark_atomic64_uav(ctx, &intr->src[0]);
    const struct dxil_value *retval =
       emit_atomic_binop(ctx, handle, dxil_op, coord, value, nir_src_bit_size(intr->src[2]));
 
@@ -4460,6 +4488,8 @@ emit_ssbo_atomic_comp_swap(struct ntd_context *ctx, nir_intrinsic_instr *intr)
       offset, int32_undef, int32_undef
    };
 
+   if (nir_src_bit_size(intr->src[3]) == 64)
+      mark_atomic64_uav(ctx, &intr->src[0]);
    const struct dxil_value *retval =
       emit_atomic_cmpxchg(ctx, handle, coord, cmpval, newval, nir_src_bit_size(intr->src[3]));
 

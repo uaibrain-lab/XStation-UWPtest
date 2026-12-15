@@ -31,6 +31,9 @@ for name in ('emit_atomic_binop', 'emit_atomic_cmpxchg'):
 calls = re.findall(r'emit_atomic_(?:binop|cmpxchg)\(ctx, [^;]*\);', ntd)
 assert len(calls) == 4 and all('bit_size' in c for c in calls), calls
 assert ntd.count('ctx->mod.feats.atomic_int64_typed = true;') == 2
+# PSV0 flags the buffers 64-bit atomics use (dxv rejects a module/PSV mismatch).
+assert ntd.count('mark_atomic64_uav(ctx, &intr->src[0]);') == 2
+assert 'res->resource_flags |= XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64;' in ntd
 heap = ntd.index('if (ctx->uav_int64_atomics && ctx->mod.feats.resource_descriptor_heap_indexing)')
 assert heap < ntd.index('return emit_metadata(ctx) &&')
 assert ntd.index('if (!emit_function(ctx, func, impl))') < heap
