@@ -71,6 +71,19 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 - DET-009 — Novas traduções DS incluem bytes, extensão de sinal e operações atômicas. Sem atomic64, apenas reduções LDS compatíveis e sem retorno observado usam duas metades de 32 bits. Uma operação incompatível ou um módulo rejeitado pode fazer o renderer omitir um draw ou dispatch, com possível perda visual. Falhas de compilação não entram no cache.
 - Validação local — 26 testes Python e regressão C++ do tradutor e da IR passaram. O spirv-val aceitou 14 módulos sintéticos para Vulkan 1.2. Em 224 execuções no lavapipe, os bytes lidos coincidiram com a referência. A integração preserva a correção de índices de ae939760 e o teste independente, adaptado à nova função. Cache v74. Faltam CI desta revisão consolidada, build UWP e validação de Dozen/DXIL no Xbox.
 
+### Lotes da auditoria (2026-12-15, branches `detroit/*` empilhadas, sem console)
+
+Níveis de evidência: **CPU** = tradutor/IR de produção executado em harness; **DXIL** = `spirv2dxil` do overlay + validador `dxv` da Microsoft; **build** = runtime Windows (CLANG64) do CI. Nada abaixo foi executado no Series S.
+
+- Atomics de buffer 64 bits (`ADD/SUB/AND/OR/XOR/CMPSWAP_X2`, retorno GLC, `BUFFER_ATOMIC_SUB`): CPU (22 casos; código anterior rejeita), build.
+- Dozen int64 em buffer (somente overlay CUSA08344): DXIL (SM 6.6 aceito pelo dxv; i32 inalterado; SM 6.5 recusa sem abortar), build do driver. O job DXIL encontrou e corrigiu dois defeitos próprios: versão do validador limitando o shader model e falta de `UsedByAtomic64` na PSV0. Recurso exposto só se SM 6.6 + Int64 + `AtomicInt64OnDescriptorHeapResource` + validador ≥ 1.6; caps medidas vão para o log (`dzn: caps ...`). Pendente: leitura dessa linha no Series S.
+- Trabalho de GPU descartado: contado na origem (shader rejeitado, pipeline não criado), resumo no log, `BB_STRICT=1` opcional, HUD/log do host via export opcional `xstation_skipped_work` (CSV compartilhado inalterado). CPU, build (export verificado no PE).
+- Backports do upstream shadPS4 (1527741), com autoria preservada: 6 opcodes (`S_BFM_B64`, `S_GETREG_B32` com rejeição recuperável, `S_SLEEP`, `BUFFER_WBINVL1[_SC]`, `IMAGE_SAMPLE_D_CL`, `IMAGE_GATHER4_C_L`; CPU, build) e 24 correções de recompilador/`video_core` (build). Seis aplicadas com fuzz foram revertidas por contexto errado ou dependência ausente; ficam fora até haver caso reproduzido.
+- `DS_MIN/MAX[_RTN]_F32` por pares de atomics inteiros (D3D12 não tem min/max float atômico): CPU (12 000 intercalações de até 64 lanes, ±0/inf/denormais; mutação detectada). NaN não modelado.
+- Correção de build da main: ordem de include em `shared_memory_barrier_pass.cpp` (main quebrada no Windows antes desta série).
+- Revisão: o risco apontado na auditoria para `LowerUnobservedReductions` não se confirmou; passe não alterado. `DS_INC_U32` ignora o limite DATA (pré-existente, só diverge com DATA ≠ 0xFFFFFFFF).
+- Cache v80.
+
 ## Matriz de validação e coleta
 
 Em cada teste registrar modelo S/X, CUSA08344 v1.00, commit, hashes de runtime/Dozen/pacote, cache frio/quente, resolução interna/saída, duração/rota, FPS médio, p95/p99, pico e limite de memória, falhas e logs. Medir sem depurador quando relevante para limites de memória. QTEs: botão simples/segurado, mashing, analógico direcional/circular, swipe, inclinação, sacudida, diálogo cronometrado e combinações. Testar save interrompido com cópia de segurança, recuperação, suspend/resume e reinstalação. Sem apagar saves reais. Repetir cenas dinâmicas e medir hitches em 3 passagens.
