@@ -35,8 +35,15 @@ if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
     # they are, then link the same object against every static library the build produced.
     echo "spirv2dxil link failed; locating NIR core symbols"
-    find "$work/build" -name '*.a' -print0 | xargs -0 nm -A --defined-only 2>/dev/null |
-        grep -E ' T (nir_builder_instr_insert|nir_validate_shader)$' || echo "not in any archive"
+    nir_a="$work/build/src/compiler/nir/libnir.a"
+    ls -l "$nir_a" || true
+    head -c 8 "$nir_a" | od -c | head -1 || true   # "!<thin>" marks a thin archive
+    ar t "$nir_a" | wc -l || true
+    ar t "$nir_a" | grep -E '/nir(_builder|_validate)?\.c\.o$' || echo "nir.c/nir_builder.c objects not in libnir.a"
+    find "$work/build" -name 'nir_builder.c.o' -o -name 'nir.c.o' | head
+    grep -n "nir_builder.c\|'nir.c'\|libnir\b\|_libnir\|idep_nir\b" "$work/source/src/compiler/nir/meson.build" | head -30
+    find "$work/build" -name '*.a' -print0 | xargs -0 -n1 sh -c 'nm -A --defined-only "$0" 2>&1' |
+        grep -E '(T|t) (nir_builder_instr_insert|nir_validate_shader)$' || echo "not in any archive"
     ninja -C "$work/build" -t targets all | grep -E '\.a:' | cut -d: -f1 | sort -u > "$work/archives.txt"
     ninja -C "$work/build" $(cat "$work/archives.txt") >/dev/null
     mapfile -t archives < <(sed "s|^|$work/build/|" "$work/archives.txt")
