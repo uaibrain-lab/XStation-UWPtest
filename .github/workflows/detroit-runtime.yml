@@ -74,6 +74,8 @@ jobs:
             libvulkan-dev mesa-vulkan-drivers spirv-tools
       - name: Detroit production GCN and IR regressions
         run: CXX=g++-14 bash engines/CUSA08344/tests/test_detroit_spill.sh
+      - name: Detroit production MUBUF atomic translation
+        run: CXX=g++-14 bash engines/CUSA08344/tests/test_detroit_buffer_atomic.sh
       - name: Detroit SPIR-V validation and software Vulkan dispatches
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
