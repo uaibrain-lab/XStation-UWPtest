@@ -1,6 +1,6 @@
 # Roadmap — Detroit: Become Human no Xbox Series S
 
-Atualizado em 2026-12-14. Escopo: PS4 CUSA08344 v1.00, aplicativo UWP independente em Developer Mode, usando dump próprio autorizado. Não é um port do executável de PC. Cadeia: GCN → shadPS4 → SPIR-V → Mesa Dozen/NIR → DXIL → D3D12. Não alterar Arara ou os outros títulos nesta fase.
+Atualizado em 2026-12-15. Escopo: PS4 CUSA08344 v1.00, aplicativo UWP independente em Developer Mode, usando dump próprio autorizado. Não é um port do executável de PC. Cadeia: GCN → shadPS4 → SPIR-V → Mesa Dozen/NIR → DXIL → D3D12. Não alterar Arara ou os outros títulos nesta fase.
 
 ## Definição de concluído
 
@@ -21,7 +21,7 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 | M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial. Cache v74 (consolidação), regressões de IR e storage no lavapipe. Dozen e GPU do Series S pendentes |
 | M2 | DET-003 P1 | Investigar c0000374; ≥50 boots sem falha ou causa raiz corrigida e documentada | Hipótese herdada de GoW, não comprovada no Detroit |
 | M2 | DET-004 P1 | Não fechar após save normal; 10 saves seguidos, jogo continua | Código corrigido, regressão CI aprovada; console pendente |
-| M2 | DET-005 P1 | Save → fechar → reabrir → continuar; matar durante escrita; suspend/resume; exportação e reinstalação documentadas | Transações e metadados testados em CPU; ciclo de vida pendente |
+| M2 | DET-005 P1 | Save → fechar → reabrir → continuar; matar durante escrita; suspend/resume; exportação e reinstalação documentadas | Correção de criação vazia e truncamento transacional em branch de runtime; regressões CPU aprovadas; ciclo de vida e console pendentes |
 | M2 | DET-006 P1 | Audio3d SDL3: música, voz e efeitos audíveis, log SDL stereo, sincronização | Mixer estéreo implementado; hardware pendente |
 | M3 | DET-008 P2 | Diferencial PC, ≥10 cenas, classificar divergências em recompilador/Dozen/hardware | Aberto |
 | M3 | DET-007 P2 | Overrides específicos do Detroit apenas com defeito reproduzível e captura antes/depois | Condicional a DET-008; hash diferente não é objetivo isolado |
@@ -71,12 +71,48 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 - DET-009 — Novas traduções DS incluem bytes, extensão de sinal e operações atômicas. Sem atomic64, apenas reduções LDS compatíveis e sem retorno observado usam duas metades de 32 bits. Uma operação incompatível ou um módulo rejeitado pode fazer o renderer omitir um draw ou dispatch, com possível perda visual. Falhas de compilação não entram no cache.
 - Validação local — 26 testes Python e regressão C++ do tradutor e da IR passaram. O spirv-val aceitou 14 módulos sintéticos para Vulkan 1.2. Em 224 execuções no lavapipe, os bytes lidos coincidiram com a referência. A integração preserva a correção de índices de ae939760 e o teste independente, adaptado à nova função. Cache v74. Faltam CI desta revisão consolidada, build UWP e validação de Dozen/DXIL no Xbox.
 
+## Execução paralela — handoff arquitetural (2026-12-15)
+
+Base comum: `15a9b07c0ac02fa0451af4c69fdda216717898d6`. A divisão evita duplicar trabalho entre Claude e ChatGPT. A branch de runtime é candidata; não representa integração na main nem aceite no Series S. O roadmap arquitetural complementa, não substitui, os marcos DET existentes.
+
+| Lote do handoff | Responsável / estado da frente | Critério restante |
+|---|---|---|
+| 0 — erros, omissões, captura | Claude: branches gráficas; main já rejeita traduções explicitamente inválidas e remove lista padrão herdada de skips | Captura reproduzível, contabilidade completa, falhas recuperáveis comprovadas |
+| 1 — sonda de capacidades | Claude (gráficos); aceite bloqueado até Series S | SM, OPTIONS9/11, wave size, microtestes reais |
+| 2 — atomics GCN | Claude: `detroit/buffer-atomic-x2` e ramos descendentes | Testes diferenciais para semântica e retornos; console |
+| 3 — Dozen/DXIL | Claude: `detroit/dozen-int64-atomics`; não promover por mera existência de commits | DXIL offline válido, capacidades reais e execução sob disputa |
+| 4 — LDS64 | Claude; condicional à sonda | Semântica exata, sem spinlock ou aproximação |
+| 5 — spill LDS | Claude | Grid hoje omitido executado com resultado idêntico |
+| 6 — diferencial gráfico | Claude: regressões GCN e infraestrutura de DXIL em desenvolvimento | Evidência por backend, não apenas build |
+| 7 — desempenho/mídia | Claude: GPU; ChatGPT: identificação de mídia via imports e evidência funcional, sem tuning especulativo | DET-012 primeiro; ganho só com medidas comparáveis no console |
+| 8 — imports, saves, serviços | ChatGPT: `detroit/runtime-compatibility`; candidato DET-005 já testado em CPU | Relatório de imports do dump autorizado, estabilidade de save e ciclo de vida; console |
+
+### Frente independente de runtime (ChatGPT)
+
+Branch exclusiva: [detroit/runtime-compatibility](https://github.com/uaibrain-lab/XStation-UWPtest/tree/detroit/runtime-compatibility). Não alterar `graphics/mesa`, `gpu/shadps4`, workflows gráficos, branches do Claude, main, outros títulos ou assets proprietários. Antes de cada alteração, comparar arquivos com os ramos ativos do Claude; se houver sobreposição, mudar de tarefa ou coordenar explicitamente. Não fazer merge/rebase automático na main. Manter commits pequenos com testes de regressão focais; evitar builds UWP completos até marcos reais.
+
+| Ordem | Trabalho | Aceite / evidência |
+|---|---|---|
+| R1 (DET-005) | Corrigir perda de criação vazia e truncamento de arquivos de save em abertura transacional | **CPU aprovado:** `test_detroit_save_open.py` falhou antes (arquivo novo ausente) e passou depois. Commit [35621dcd](https://github.com/uaibrain-lab/XStation-UWPtest/commit/35621dcd40d080f51eb898b442e7edb4ef16f39a). Criação vazia exclusiva; truncamento efetivo no fechamento; atualização sem escrita não substitui arquivo; EEXIST/ENOENT; processo interrompido preserva checkpoint e remount limpa temporário. `test_detroit_savedata.py` e `test_detroit_save_metadata.py` também passaram localmente. CI focal novo, Windows/UWP e console pendentes. Escopo: aberturas de save graváveis. |
+| R2 (DET-005) | Corrigir estado de término/reinicialização e descarte seguro de mounts/sessões; validar metadados, modos e falhas de E/S | Testes do código real com falhas injetadas; sem perda do save anterior. Não presumir semântica PS4 sem referência. |
+| R3 (DET-019) | Gerar `imports-report.json` no fluxo de link/carregamento, discriminando resolvidos, stubs explícitos e não resolvidos | Fixture sintética com as três categorias, determinismo, imports ausentes não tratados como sucesso; relatório real requer dump autorizado do usuário. |
+| R4 (DET-012/016) | Identificar as APIs de vídeo realmente importadas/chamadas; corrigir contrato de envio/recepção/flush se aplicável | Teste de mídia real ou sintético reproduzível, sem perda por backpressure ou reordenação; sem alegar FPS ou A/V real até medir. |
+| R5 (DET-005/006/011) | Corrigir falhas independentes nos serviços PS4, áudio, QTE e ciclo de vida que provas locais identifiquem | Regressão funcional red→green por defeito; hardware para validar som, controle e suspend/resume. |
+| R6 | Consolidar após coordenação dos ramos | Revisar conflitos, CI, build e staging em marco apropriado; aceite integral exige campanha no console. |
+
+**Matriz de evidência desta frente**: R1 CPU/host Linux aprovado; CI independente pendente de execução; lavapipe, DXIL offline e WARP não aplicáveis ao defeito de filesystem; Series S pendente. Não equivale a compatibilidade integral de SaveData.
+
+**Placar desta frente** (início 30, sem sequência anterior): R1 +1 por avanço funcional comprovado = **31**; 1 acerto consecutivo, 0 erros consecutivos. Rodada sem avanço ou mera auditoria: -3; terceiro erro consecutivo: -10 no lugar da penalidade normal; terceiro acerto consecutivo: +6 no lugar do ponto normal; zerar a sequência oposta a cada resultado. Registrar commit, teste falhando antes/passando depois e limites; não pontuar novamente evidência antiga nem atualização de documentos. Ao chegar a zero, pausar somente esta automação.
+
 ## Matriz de validação e coleta
 
 Em cada teste registrar modelo S/X, CUSA08344 v1.00, commit, hashes de runtime/Dozen/pacote, cache frio/quente, resolução interna/saída, duração/rota, FPS médio, p95/p99, pico e limite de memória, falhas e logs. Medir sem depurador quando relevante para limites de memória. QTEs: botão simples/segurado, mashing, analógico direcional/circular, swipe, inclinação, sacudida, diálogo cronometrado e combinações. Testar save interrompido com cópia de segurança, recuperação, suspend/resume e reinstalação. Sem apagar saves reais. Repetir cenas dinâmicas e medir hitches em 3 passagens.
 
 ## Próxima execução
 
+Na frente independente, priorizar R2/R3 sem esperar a conclusão do Claude; cada rodada deve implementar e testar uma correção concreta. Na frente gráfica, manter os critérios abaixo sob responsabilidade do Claude.
+
 Em The Hostage, identificar rejeições de shaders em `vk_pipeline_cache.cpp` (`TranslateModule`) e verificar se exigem atomic64 com retorno observado ou compare-and-swap. Para cada falha, reproduzir a sequência mínima no tradutor e comparar memória e valores retornados com a referência. Exigir zero draws ou dispatches omitidos por essas rejeições na rota fria e quente.
 
 DET-002: verificar a instrumentação existente em source/game_app.cpp e renderer; acrescentar somente o que falta para memória UWP e associação com frametime. DET-015 e DET-019 (imports e demais workarounds) podem avançar enquanto hardware não estiver acessível. Usar testes focais e reservar builds completos para baseline e marcos reais. Ao não restar trabalho útil sem hardware/dump, registrar uma ação concreta para retomada e pausar. Sem prometer prazos ou publicar release. Após Detroit aprovado, seguir a fila sequencial The Last of Us Remastered → God of War (2018), em branches isoladas e apps independentes; nenhuma migração antes do aceite.
+
