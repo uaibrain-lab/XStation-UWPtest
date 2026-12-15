@@ -59,6 +59,77 @@ IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program) {
     return extra_atomic_types;
 }
 
+// Dozen lacks 64-bit atomics. A reduction using just one commutative operation
+// and no returned values only needs its final value after synchronization. Never
+// split CAS, observed results, mixed atomics or GDS shared across dispatches.
+static void LowerUnobservedReductions(IR::Program& program) {
+    using Op = IR::Opcode;
+    Op reduction = Op::Void;
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            const Op op = inst.GetOpcode();
+            if (op < Op::SharedAtomicIAdd32 || op > Op::SharedAtomicCmpSwap64) {
+                continue;
+            }
+            if (inst.Flags<bool>() || inst.HasUses() || (reduction != Op::Void && op != reduction)) {
+                return;
+            }
+            if (op != Op::SharedAtomicIAdd64 && op != Op::SharedAtomicISub64 &&
+                op != Op::SharedAtomicAnd64 && op != Op::SharedAtomicOr64 &&
+                op != Op::SharedAtomicXor64) {
+                return;
+            }
+            reduction = op;
+        }
+    }
+    if (reduction == Op::Void) {
+        return;
+    }
+    for (auto* block : program.blocks) {
+        for (auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != reduction) {
+                continue;
+            }
+            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::U32 base = ir.BitwiseAnd(IR::U32{inst.Arg(0)}, ir.Imm32(~7U));
+            const IR::U32 upper = ir.IAdd(base, ir.Imm32(4U));
+            const IR::U64 value{inst.Arg(1)};
+            const IR::U64 operand = reduction == Op::SharedAtomicISub64
+                                        ? IR::U64{ir.ISub(ir.Imm64(u64{0}), value)}
+                                        : value;
+            const auto pair = ir.UnpackUint2x32(operand);
+            const IR::U32 lo{ir.CompositeExtract(pair, 0)};
+            const IR::U32 hi{ir.CompositeExtract(pair, 1)};
+            switch (reduction) {
+            case Op::SharedAtomicISub64:
+            case Op::SharedAtomicIAdd64: {
+                // The fetch-add returns the unique pre-add low word. Its carry
+                // contributes exactly once, regardless of high-word update order.
+                const IR::U32 old = ir.SharedAtomicIAdd(base, lo, false);
+                const IR::U32 carry{ir.CompositeExtract(ir.IAddCarry(old, lo), 1)};
+                (void)ir.SharedAtomicIAdd(upper, ir.IAdd(hi, carry), false);
+                break;
+            }
+            case Op::SharedAtomicAnd64:
+                (void)ir.SharedAtomicAnd(base, lo, false);
+                (void)ir.SharedAtomicAnd(upper, hi, false);
+                break;
+            case Op::SharedAtomicOr64:
+                (void)ir.SharedAtomicOr(base, lo, false);
+                (void)ir.SharedAtomicOr(upper, hi, false);
+                break;
+            case Op::SharedAtomicXor64:
+                (void)ir.SharedAtomicXor(base, lo, false);
+                (void)ir.SharedAtomicXor(upper, hi, false);
+                break;
+            default:
+                UNREACHABLE();
+            }
+            inst.Invalidate();
+        }
+    }
+}
+
 // Simplifies down U16 and U64 shared memory operations to U32 when aliasing is not supported and
 // atomics of the same type are not used.
 void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
@@ -67,7 +138,12 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
         return;
     }
 
-    const auto atomic_types = CalculateSpecialSharedAtomicTypes(program);
+    auto atomic_types = CalculateSpecialSharedAtomicTypes(program);
+    if (True(atomic_types & IR::Type::U64) && !profile.supports_shared_int64_atomics &&
+        !profile.supports_buffer_int64_atomics) {
+        LowerUnobservedReductions(program);
+        atomic_types = CalculateSpecialSharedAtomicTypes(program);
+    }
     if (True(atomic_types & IR::Type::U16) && True(atomic_types & IR::Type::U64)) {
         // If both other atomic types are used, there is nothing to do.
         return;

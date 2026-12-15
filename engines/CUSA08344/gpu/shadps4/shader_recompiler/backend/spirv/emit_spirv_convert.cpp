@@ -7,10 +7,17 @@
 namespace Shader::Backend::SPIRV {
 namespace {
 Id ExtractU16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return ctx.OpBitwiseAnd(ctx.U32[1], value, ctx.ConstU32(0xffffU));
+    }
     return ctx.OpUConvert(ctx.U16, value);
 }
 
 Id ExtractS16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return ctx.OpBitFieldSExtract(ctx.S32[1], ctx.OpBitcast(ctx.S32[1], value),
+                                      ctx.u32_zero_value, ctx.ConstU32(16U));
+    }
     return ctx.OpSConvert(ctx.S16, value);
 }
 
@@ -31,10 +38,16 @@ Id ExtractS8(EmitContext& ctx, Id value) {
 } // Anonymous namespace
 
 Id EmitConvertS16F32(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return EmitConvertS32S16(ctx, ctx.OpConvertFToS(ctx.U32[1], value));
+    }
     return ctx.OpSConvert(ctx.U32[1], ctx.OpConvertFToS(ctx.U16, value));
 }
 
 Id EmitConvertS16F64(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return EmitConvertS32S16(ctx, ctx.OpConvertFToS(ctx.U32[1], value));
+    }
     return ctx.OpSConvert(ctx.U32[1], ctx.OpConvertFToS(ctx.U16, value));
 }
 
@@ -55,10 +68,16 @@ Id EmitConvertS64F64(EmitContext& ctx, Id value) {
 }
 
 Id EmitConvertU16F32(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return EmitConvertU32U16(ctx, ctx.OpConvertFToU(ctx.U32[1], value));
+    }
     return ctx.OpUConvert(ctx.U32[1], ctx.OpConvertFToU(ctx.U16, value));
 }
 
 Id EmitConvertU16F64(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return EmitConvertU32U16(ctx, ctx.OpConvertFToU(ctx.U32[1], value));
+    }
     return ctx.OpUConvert(ctx.U32[1], ctx.OpConvertFToU(ctx.U16, value));
 }
 
@@ -167,10 +186,13 @@ Id EmitConvertF64U64(EmitContext& ctx, Id value) {
 }
 
 Id EmitConvertU16U32(EmitContext& ctx, Id value) {
-    return ctx.OpUConvert(ctx.U16, value);
+    return ExtractU16(ctx, value);
 }
 
 Id EmitConvertU32U16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return ExtractU16(ctx, value);
+    }
     return ctx.OpUConvert(ctx.U32[1], value);
 }
 
@@ -191,6 +213,9 @@ Id EmitConvertS32S8(EmitContext& ctx, Id value) {
 }
 
 Id EmitConvertS32S16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return ctx.OpBitFieldSExtract(ctx.U32[1], value, ctx.u32_zero_value, ctx.ConstU32(16U));
+    }
     return ctx.OpSConvert(ctx.U32[1], value);
 }
 

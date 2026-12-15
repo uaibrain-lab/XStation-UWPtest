@@ -121,8 +121,8 @@ void EmitContext::DefineArithmeticTypes() {
     U32[1] = Name(TypeUInt(32), "u32_id");
     U8 = profile.support_int8 ? Name(TypeUInt(8), "u8_id") : U32[1];
     S8 = profile.support_int8 ? Name(TypeSInt(8), "i8_id") : S32[1];
-    U16 = Name(TypeUInt(16), "u16_id");
-    S16 = Name(TypeSInt(16), "i16_id");
+    U16 = profile.support_int16 ? Name(TypeUInt(16), "u16_id") : U32[1];
+    S16 = profile.support_int16 ? Name(TypeSInt(16), "i16_id") : S32[1];
     if (info.uses_fp16) {
         F16[1] = Name(TypeFloat(16), "f16_id");
     }
@@ -246,9 +246,6 @@ void EmitContext::DefineBatchJob() {
 }
 
 void EmitContext::DefineBufferProperties() {
-    if (!profile.needs_buffer_offsets && !Batched()) {
-        return;
-    }
     for (u32 i = 0; i < buffers.size(); i++) {
         auto& buffer = buffers[i];
         const auto& desc = info.buffers[i];
@@ -257,6 +254,11 @@ void EmitContext::DefineBufferProperties() {
             continue;
         }
 
+        // Even a four-byte descriptor alignment can leave a sub-dword offset.
+        if (!profile.needs_buffer_offsets && !Batched() &&
+            False(desc.used_types & (IR::Type::U8 | IR::Type::U16))) {
+            continue;
+        }
         Id buf_offset;
         if (Batched()) {
             // bbport: the job's byte offset into this binding's window.
@@ -920,7 +922,10 @@ void EmitContext::DefineBuffers() {
             spv_buffer.Alias(PointerType::U64) =
                 DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
         }
-        if (True(desc.used_types & IR::Type::U32)) {
+        // Packed accesses use dword pointers, even on byte/halfword-only bindings.
+        if (True(desc.used_types & IR::Type::U32) ||
+            (!profile.support_int8 && True(desc.used_types & IR::Type::U8)) ||
+            (!profile.support_storage16 && True(desc.used_types & IR::Type::U16))) {
             spv_buffer.Alias(PointerType::U32) =
                 DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, U32[1]);
         }
@@ -928,7 +933,7 @@ void EmitContext::DefineBuffers() {
             spv_buffer.Alias(PointerType::F32) =
                 DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, F32[1]);
         }
-        if (True(desc.used_types & IR::Type::U16)) {
+        if (profile.support_storage16 && True(desc.used_types & IR::Type::U16)) {
             spv_buffer.Alias(PointerType::U16) =
                 DefineBuffer(desc.is_written, is_coherent, 1, desc.buffer_type, U16);
         }

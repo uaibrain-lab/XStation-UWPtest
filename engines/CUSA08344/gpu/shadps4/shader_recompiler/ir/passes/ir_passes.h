@@ -45,6 +45,7 @@ void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtim
 void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_info,
                              const Profile& profile);
 void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile);
+IR::Type LowerSharedAccess(IR::Inst& inst, u32 binding, const IR::U32& byte_address);
 void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_info,
                                const Profile& profile);
 

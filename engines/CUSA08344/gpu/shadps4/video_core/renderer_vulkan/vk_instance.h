@@ -163,6 +163,10 @@ public:
         return features.shaderInt16;
     }
 
+    bool IsStorageBuffer16Supported() const {
+        return features.shaderInt16 && storage_buffer_16;
+    }
+
     /// Returns true if 8-bit ints are supported in shaders
     bool IsShaderInt8Supported() const {
         return vk12_features.shaderInt8 && vk12_features.storageBuffer8BitAccess;
@@ -427,6 +431,10 @@ public:
         return properties.limits.minStorageBufferOffsetAlignment;
     }
 
+    u64 MaxStorageBufferRange() const {
+        return properties.limits.maxStorageBufferRange;
+    }
+
     /// Returns the minimum alignment required for accessing host-mapped device memory
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
@@ -589,6 +597,7 @@ private:
     vk::PhysicalDeviceVulkan13Properties vk13_props;
     vk::PhysicalDevicePushDescriptorPropertiesKHR push_descriptor_props;
     vk::PhysicalDeviceFeatures features;
+    bool storage_buffer_16{};
     vk::PhysicalDeviceVulkan12Features vk12_features;
     vk::PhysicalDeviceVulkan13Features vk13_features;
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_state_3_features;

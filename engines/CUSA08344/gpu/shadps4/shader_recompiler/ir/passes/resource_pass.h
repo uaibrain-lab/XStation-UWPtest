@@ -37,6 +37,7 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicIAdd32:
     case IR::Opcode::BufferAtomicIAdd64:
     case IR::Opcode::BufferAtomicISub32:
+    case IR::Opcode::BufferAtomicISub64:
     case IR::Opcode::BufferAtomicSMin32:
     case IR::Opcode::BufferAtomicSMin64:
     case IR::Opcode::BufferAtomicUMin32:
@@ -50,10 +51,14 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
     case IR::Opcode::BufferAtomicInc32:
     case IR::Opcode::BufferAtomicDec32:
     case IR::Opcode::BufferAtomicAnd32:
+    case IR::Opcode::BufferAtomicAnd64:
     case IR::Opcode::BufferAtomicOr32:
+    case IR::Opcode::BufferAtomicOr64:
     case IR::Opcode::BufferAtomicXor32:
+    case IR::Opcode::BufferAtomicXor64:
     case IR::Opcode::BufferAtomicSwap32:
     case IR::Opcode::BufferAtomicCmpSwap32:
+    case IR::Opcode::BufferAtomicCmpSwap64:
     case IR::Opcode::BufferAtomicFCmpSwap32:
         return true;
     default:

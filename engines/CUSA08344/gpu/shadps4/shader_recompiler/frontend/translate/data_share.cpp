@@ -14,6 +14,40 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:
         return DS_OP<IR::U64>(inst, AtomicOp::Add, false);
+    case Opcode::DS_SUB_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Sub, false);
+    case Opcode::DS_MIN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smin, false);
+    case Opcode::DS_MAX_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smax, false);
+    case Opcode::DS_MIN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umin, false);
+    case Opcode::DS_MAX_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umax, false);
+    case Opcode::DS_AND_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::And, false);
+    case Opcode::DS_OR_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Or, false);
+    case Opcode::DS_XOR_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Xor, false);
+    case Opcode::DS_ADD_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Add, true);
+    case Opcode::DS_SUB_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Sub, true);
+    case Opcode::DS_MIN_RTN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smin, true);
+    case Opcode::DS_MAX_RTN_I64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Smax, true);
+    case Opcode::DS_MIN_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umin, true);
+    case Opcode::DS_MAX_RTN_U64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Umax, true);
+    case Opcode::DS_AND_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::And, true);
+    case Opcode::DS_OR_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Or, true);
+    case Opcode::DS_XOR_RTN_B64:
+        return DS_OP<IR::U64>(inst, AtomicOp::Xor, true);
     case Opcode::DS_SUB_U32:
         return DS_OP(inst, AtomicOp::Sub, false);
     case Opcode::DS_INC_U32:
@@ -44,6 +78,10 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP(inst, AtomicOp::Add, true);
     case Opcode::DS_SUB_RTN_U32:
         return DS_OP(inst, AtomicOp::Sub, true);
+    case Opcode::DS_MIN_RTN_I32:
+        return DS_OP(inst, AtomicOp::Smin, true);
+    case Opcode::DS_MAX_RTN_I32:
+        return DS_OP(inst, AtomicOp::Smax, true);
     case Opcode::DS_MIN_RTN_U32:
         return DS_OP(inst, AtomicOp::Umin, true);
     case Opcode::DS_MAX_RTN_U32:
@@ -70,6 +108,18 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_READ(32, false, true, false, inst);
     case Opcode::DS_READ2ST64_B32:
         return DS_READ(32, false, true, true, inst);
+    case Opcode::DS_READ_I8:
+    case Opcode::DS_READ_U8:
+    case Opcode::DS_READ_I16:
+    case Opcode::DS_WRITE_B8:
+        if (info.hw_stage != HwStage::Compute && !inst.control.ds.gds) {
+            return LogMissingOpcode(inst);
+        }
+        if (inst.opcode == Opcode::DS_WRITE_B8) {
+            return DS_WRITE(8, false, false, false, inst);
+        }
+        return DS_READ(inst.opcode == Opcode::DS_READ_I16 ? 16 : 8,
+                       inst.opcode != Opcode::DS_READ_U8, false, false, inst);
     case Opcode::DS_READ_U16:
         return DS_READ(16, false, false, false, inst);
     case Opcode::DS_CONSUME:
@@ -207,7 +257,7 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
     const IR::VectorReg data0{inst.src[1].code};
     const IR::VectorReg data1{inst.src[2].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.hw_stage == HwStage::Fragment) {
+    if (info.hw_stage == HwStage::Fragment && !is_gds) {
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
@@ -247,6 +297,16 @@ void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool strid
             ir.WriteShared(bit_size, ir.GetVectorReg(data0), addr0, is_gds);
         } else if (bit_size == 16) {
             ir.WriteShared(bit_size, ir.UConvert(16, ir.GetVectorReg(data0)), addr0, is_gds);
+        } else if (bit_size == 8) {
+            const IR::U32 word = ir.BitwiseAnd(addr0, ir.Imm32(~3U));
+            const IR::U32 shift = ir.IMul(ir.BitwiseAnd(addr0, ir.Imm32(3U)), ir.Imm32(8U));
+            const IR::U32 byte = ir.GetVectorReg(data0);
+            // Only touch this byte. A neighboring lane may update the same dword.
+            const IR::U32 clear = ir.BitFieldInsert(ir.Imm32(0U), ir.BitwiseNot(byte),
+                                                     shift, ir.Imm32(8U));
+            const IR::U32 set = ir.BitFieldInsert(ir.Imm32(0U), byte, shift, ir.Imm32(8U));
+            (void)ir.SharedAtomicAnd(word, ir.BitwiseNot(clear), is_gds);
+            (void)ir.SharedAtomicOr(word, set, is_gds);
         }
     }
 }
@@ -257,7 +317,7 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
     const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
     IR::VectorReg dst_reg{inst.dst[0].code};
     const u32 offset = (inst.control.ds.offset1 << 8u) + inst.control.ds.offset0;
-    if (info.hw_stage == HwStage::Fragment) {
+    if (info.hw_stage == HwStage::Fragment && !is_gds) {
         ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
                    "Unexpected shared memory offset alignment: {}", offset);
         ir.SetVectorReg(dst_reg, ir.GetVectorReg(GetScratchVgpr(offset)));
@@ -290,6 +350,13 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
         }
     } else {
         const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(offset));
+        if (bit_size == 8) {
+            const IR::U32 word = ir.BitwiseAnd(addr0, ir.Imm32(~3U));
+            const IR::U32 shift = ir.IMul(ir.BitwiseAnd(addr0, ir.Imm32(3U)), ir.Imm32(8U));
+            const IR::U32 data = ir.SharedAtomicOr(word, ir.Imm32(0U), is_gds);
+            ir.SetVectorReg(dst_reg, ir.BitFieldExtract(data, shift, ir.Imm32(8U), is_signed));
+            return;
+        }
         const IR::Value data = ir.LoadShared(bit_size, is_signed, addr0, is_gds);
         if (bit_size == 64) {
             const auto vector = ir.UnpackUint2x32(IR::U64{data});
@@ -298,7 +365,9 @@ void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride
         } else if (bit_size == 32) {
             ir.SetVectorReg(dst_reg, IR::U32{data});
         } else if (bit_size == 16) {
-            ir.SetVectorReg(dst_reg++, IR::U32{ir.UConvert(32, IR::U16{data})});
+            const IR::U16 half{data};
+            ir.SetVectorReg(dst_reg, IR::U32{is_signed ? ir.SConvert(32, half)
+                                                       : ir.UConvert(32, half)});
         }
     }
 }

@@ -632,6 +632,7 @@ bool Instance::CreateDevice() {
     };
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    storage_buffer_16 = vk11_features.storageBuffer16BitAccess;
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     if (!core13) {
@@ -721,9 +722,8 @@ bool Instance::CreateDevice() {
                 .shaderImageGatherExtended = features.shaderImageGatherExtended,
                 .shaderStorageImageExtendedFormats = features.shaderStorageImageExtendedFormats,
                 .shaderStorageImageMultisample = features.shaderStorageImageMultisample,
+                // Match NeedsTypedStorageImages even when the optional upscaler is disabled.
                 .shaderStorageImageReadWithoutFormat = features.shaderStorageImageReadWithoutFormat,
-                // bbport: required by the FSR 3 accumulate shaders (vk_temporal_upscaler).
-                .shaderStorageImageReadWithoutFormat = fsr4vk,
                 .shaderStorageImageWriteWithoutFormat =
                     features.shaderStorageImageWriteWithoutFormat,
                 .shaderClipDistance = features.shaderClipDistance,

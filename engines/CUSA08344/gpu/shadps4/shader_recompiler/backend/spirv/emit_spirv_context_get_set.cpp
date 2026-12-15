@@ -454,6 +454,26 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
     return result;
 }
 
+// Addresses already include the binding offset in units of the guest element.
+// Split only after adding it, since the offset can select the upper half of a word.
+static std::pair<Id, Id> PackedBufferAddress(EmitContext& ctx, u32 handle, Id address, u32 bits) {
+    const auto [id, pointer_type] = ctx.buffers[handle].Alias(PointerType::U32);
+    const Id word = ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.ConstU32(bits == 8 ? 2U : 1U));
+    const Id lane = ctx.OpBitwiseAnd(ctx.U32[1], address, ctx.ConstU32(32U / bits - 1U));
+    const Id shift = ctx.OpIMul(ctx.U32[1], lane, ctx.ConstU32(bits));
+    return {ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, word), shift};
+}
+
+static Id LoadPackedBuffer(EmitContext& ctx, u32 handle, Id address, u32 bits) {
+    const auto [ptr, shift] = PackedBufferAddress(ctx, handle, address, bits);
+    // Writable neighbors may use atomic compare-exchange on this same word.
+    const Id word = ctx.info.buffers[handle].is_written
+                        ? ctx.OpAtomicLoad(ctx.U32[1], ptr, ctx.ConstU32(u32(spv::Scope::Device)),
+                                           ctx.u32_zero_value)
+                        : ctx.OpLoad(ctx.U32[1], ptr);
+    return ctx.OpBitFieldUExtract(ctx.U32[1], word, shift, ctx.ConstU32(bits));
+}
+
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     if (ctx.IsNullBuffer(handle)) return ctx.u8_zero_value;
     const auto& spv_buffer = ctx.buffers[handle];
@@ -461,12 +481,7 @@ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     if (!ctx.profile.support_int8) {
-        const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U32);
-        const Id word = ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.ConstU32(2U));
-        const Id shift = ctx.OpShiftLeftLogical(ctx.U32[1],
-            ctx.OpBitwiseAnd(ctx.U32[1], address, ctx.ConstU32(3U)), ctx.ConstU32(3U));
-        const Id ptr = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, word);
-        return ctx.OpBitFieldUExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ptr), shift, ctx.ConstU32(8U));
+        return LoadPackedBuffer(ctx, handle, address, 8U);
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U8);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address)};
@@ -479,6 +494,10 @@ Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
     if (const Id offset = spv_buffer.Offset(PointerSize::B16); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
+    }
+    if (!ctx.profile.support_storage16) {
+        const Id raw = LoadPackedBuffer(ctx, handle, address, 16U);
+        return ctx.profile.support_int16 ? ctx.OpUConvert(ctx.U16, raw) : raw;
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U16);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address)};
@@ -560,28 +579,8 @@ void EmitStoreBufferU8(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id v
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     if (!ctx.profile.support_int8) {
-        // Updating one byte must preserve concurrent stores to the other bytes in this word.
-        const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U32);
-        const Id word = ctx.OpShiftRightLogical(ctx.U32[1], address, ctx.ConstU32(2U));
-        const Id shift = ctx.OpShiftLeftLogical(ctx.U32[1],
-            ctx.OpBitwiseAnd(ctx.U32[1], address, ctx.ConstU32(3U)), ctx.ConstU32(3U));
-        const Id ptr = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, word);
-        const Id scope = ctx.ConstU32(static_cast<u32>(spv::Scope::Device));
-        const Id header = ctx.OpLabel(), body = ctx.OpLabel();
-        const Id next = ctx.OpLabel(), merge = ctx.OpLabel();
-        ctx.OpBranch(header);
-        ctx.AddLabel(header);
-        ctx.OpLoopMerge(merge, next, spv::LoopControlMask::MaskNone);
-        ctx.OpBranch(body);
-        ctx.AddLabel(body);
-        const Id previous = ctx.OpAtomicLoad(ctx.U32[1], ptr, scope, ctx.u32_zero_value);
-        const Id updated = ctx.OpBitFieldInsert(ctx.U32[1], previous, value, shift, ctx.ConstU32(8U));
-        const Id actual = ctx.OpAtomicCompareExchange(ctx.U32[1], ptr, scope,
-            ctx.u32_zero_value, ctx.u32_zero_value, updated, previous);
-        ctx.OpBranchConditional(ctx.OpIEqual(ctx.U1[1], actual, previous), merge, next);
-        ctx.AddLabel(next);
-        ctx.OpBranch(header);
-        ctx.AddLabel(merge);
+        const auto [ptr, shift] = PackedBufferAddress(ctx, handle, address, 8U);
+        StorePackedBuffer(ctx, ptr, value, shift, ctx.ConstU32(8U));
         return;
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U8);
@@ -594,6 +593,14 @@ void EmitStoreBufferU16(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id 
     const auto& spv_buffer = ctx.buffers[handle];
     if (const Id offset = spv_buffer.Offset(PointerSize::B16); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
+    }
+    if (!ctx.profile.support_storage16) {
+        const auto [ptr, shift] = PackedBufferAddress(ctx, handle, address, 16U);
+        if (ctx.profile.support_int16) {
+            value = ctx.OpUConvert(ctx.U32[1], value);
+        }
+        StorePackedBuffer(ctx, ptr, value, shift, ctx.ConstU32(16U));
+        return;
     }
     const auto [id, pointer_type] = spv_buffer.Alias(PointerType::U16);
     const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address)};

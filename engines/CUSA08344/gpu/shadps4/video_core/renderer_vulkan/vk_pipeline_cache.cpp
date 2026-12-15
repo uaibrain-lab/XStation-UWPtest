@@ -463,12 +463,15 @@ void PipelineCache::RunTranslation(TranslateJob& job) {
         job.program = std::make_unique<Program>(job.hw_stage, job.sw_stage, params);
         job.module = TranslateModule(job.program->info, job.runtime_info, params.code, job.perm_idx,
                                      binding, job_pools, job.spv);
-        job.spec.emplace(job.program->info, job.runtime_info, profile, job.start);
+        if (job.module) {
+            job.spec.emplace(job.program->info, job.runtime_info, profile, job.start);
+        }
     } else {
         auto info = Shader::Info(job.hw_stage, job.sw_stage, params);
         job.module = TranslateModule(info, job.runtime_info, params.code, job.perm_idx, binding,
                                      job_pools, job.spv);
     }
+    job.failed = !job.module;
     runtime_fault_recover = outer;
 }
 
@@ -573,6 +576,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .sparse_page_shift = sparse_page_shift,
         .support_int8 = instance.IsShaderInt8Supported(),
         .support_int16 = instance.IsShaderInt16Supported(),
+        .support_storage16 = instance.IsStorageBuffer16Supported(),
         .support_int64 = instance.IsShaderInt64Supported(),
         .support_float16 = instance.IsShaderFloat16Supported(),
         .support_float64 = instance.IsShaderFloat64Supported(),
@@ -604,7 +608,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .supports_buffer_int64_atomics = instance_.IsBufferInt64AtomicsSupported(),
         .supports_shared_int64_atomics = instance_.IsSharedInt64AtomicsSupported(),
         .supports_workgroup_explicit_memory_layout =
-            instance_.IsWorkgroupMemoryExplicitLayoutSupported(),
+            instance_.IsShaderInt16Supported() && instance_.IsWorkgroupMemoryExplicitLayoutSupported(),
         .supports_amd_shader_explicit_vertex_parameter =
             instance_.IsAmdShaderExplicitVertexParameterSupported(),
         .supports_fragment_shader_barycentric = instance_.IsFragmentShaderBarycentricSupported(),
@@ -1264,8 +1268,10 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
-        if (sel.translation_pending) {
-            return false; // translated in the background: this draw is skipped
+        if (!sel.modules[stage_out_idx]) {
+            // Also stop optional stages from falling through as if disabled.
+            sel.translation_pending = true;
+            return false;
         }
         if (fetch_shader_) {
             sel.fetch_shader = fetch_shader_;
@@ -1275,6 +1281,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
     sel.translation_pending = false;
 
     // Detroit (2026-11-08), bindless materials: the fragment stage's tables follow the material
@@ -1396,7 +1403,12 @@ bool PipelineCache::RefreshComputeKey() {
     const auto cs_params = AmdGpu::GetParams(cs_pgm);
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
         GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return true;
+    return sel.infos[0] && sel.modules[0];
+}
+
+static bool SupportsShaderAtomics(const Shader::Info& info, const Shader::Profile& profile) {
+    return (!info.uses_buffer_int64_atomics || profile.supports_buffer_int64_atomics) &&
+           (!info.uses_shared_int64_atomics || profile.supports_shared_int64_atomics);
 }
 
 vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
@@ -1407,6 +1419,13 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info, Shader::Runt
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     const auto ir_program = Shader::TranslateProgram(code, job_pools, info, runtime_info, profile);
+    // SetupCapabilities asserts on missing Int64Atomics. Dozen can expose
+    // shaderInt64 without supporting atomic operations on either storage class.
+    if (!SupportsShaderAtomics(info, profile)) {
+        LOG_ERROR(Render_Vulkan, "Shader {:#x} needs unsupported 64-bit atomics (buffer {}, LDS {})",
+                  info.pgm_hash, info.uses_buffer_int64_atomics, info.uses_shared_int64_atomics);
+        return {};
+    }
     spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     // Detroit (2026-11-08): compute shaders that rely on GCN's 64 lanes, replaced by plain loops with
     // the same interface (tools/build_wave_cs.py). BB_WAVE_CS=0: the translated ones. Their running
@@ -1464,9 +1483,13 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info, Shader::Runt
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     if (patch && EmulatorSettings.IsPatchShaders()) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
-        module = CompileSPV(*patch, instance.GetDevice());
+        module = TryCompileGuestSPV(*patch, instance.GetDevice());
     } else {
-        module = CompileSPV(spv, instance.GetDevice());
+        module = TryCompileGuestSPV(spv, instance.GetDevice());
+    }
+    if (!module) {
+        LOG_ERROR(Render_Vulkan, "Skipping rejected shader {:#x} permutation {}", info.pgm_hash, perm_idx);
+        return {};
     }
     Vulkan::SetObjectName(instance.GetDevice(), module, GetShaderName(info.hw_stage, info.pgm_hash, perm_idx));
     return module;
@@ -1478,6 +1501,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     CompileTimer timer{ShaderTranslation};
     std::vector<u32> spv;
     const auto module = TranslateModule(info, runtime_info, code, perm_idx, binding, pools, spv);
+    if (!module) {
+        return {};
+    }
     if (EmulatorSettings.IsShaderCollect()) {
         auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
         const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
@@ -1566,6 +1592,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         const size_t first_idx = free_index(0);
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, first_idx, binding);
+        if (!module) {
+            return {};
+        }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, first_idx);
 
@@ -1618,6 +1647,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_hash = HashCombine(params.hash, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (!module) {
+            return {};
+        }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
@@ -1635,13 +1667,20 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
+    if (!module) {
+        return std::nullopt;
+    }
     std::optional<vk::ShaderModule> new_module{};
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
             if (m.module == module) {
                 const auto& d = instance.GetDevice();
+                const auto replacement = TryCompileGuestSPV(spv_code, d);
+                if (!replacement) {
+                    return std::nullopt;
+                }
                 d.destroyShaderModule(m.module);
-                m.module = CompileSPV(spv_code, d);
+                m.module = replacement;
                 new_module = m.module;
             }
         }

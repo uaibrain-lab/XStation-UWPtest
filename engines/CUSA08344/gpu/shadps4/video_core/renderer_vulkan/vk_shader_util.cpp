@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +45,7 @@ void DispatchComputeBatches(vk::CommandBuffer cmd, vk::PipelineLayout layout,
 }
 
 namespace {
-// bbport (Xbox, unless BB_SHADOW_FIX=0): TLOU's cached-shadow compute shader (cs 84879c67)
+// Detroit: manual comparison only (BB_SHADOW_FIX=1). TLOU's cached-shadow compute shader (cs 84879c67)
 // appends shadow candidates to a shared-memory record array at the index an atomic returns, then
 // reduces 32->16->8->4->2->1 in shared memory without barriers between the stages. On the Xbox
 // driver the records come out corrupted: 16x16 dark blocks in the 480x270 shadow mask (the
@@ -60,18 +61,22 @@ namespace {
 // result here equals its validated replacement (c9adce42...) instruction for instruction.
 // Recognized only with LocalSize 16x16x1, exactly one shared-memory OpAtomicIAdd and the five
 // "16/8/4/2/1 > lane" compares at the start of a block; anything else is left unchanged.
-bool PatchSharedAtomicShadow(std::span<const u32> code, std::vector<u32>& out) {
+bool LegacyShadowPatchEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BB_SHADOW_FIX");
-        return !(env && env[0] == '0');
+        return env && std::string_view{env} == "1";
     }();
+    return enabled;
+}
+
+bool PatchSharedAtomicShadow(std::span<const u32> code, std::vector<u32>& out) {
     constexpr u32 OpExecutionMode = 16, OpConstant = 43, OpFunction = 54, OpVariable = 59,
                   OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpIAdd = 128,
                   OpUGreaterThan = 172, OpControlBarrier = 224, OpMemoryBarrier = 225,
                   OpAtomicIAdd = 234, OpLoopMerge = 246, OpLabel = 248, LocalSize = 17,
                   Workgroup = 4,
                   Volatile = 1;
-    if (!enabled || code.size() < 5 || code[0] != 0x07230203u) {
+    if (code.size() < 5 || code[0] != 0x07230203u) {
         return false;
     }
     struct Inst {
@@ -224,13 +229,14 @@ bool PatchSharedAtomicShadow(std::span<const u32> code, std::vector<u32>& out) {
 }
 } // namespace
 
-static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device device, bool cached) {
-    if (cached && !HasSpirvFraming(code)) {
-        std::fprintf(stderr,"Pipeline cache: malformed SPIR-V, deferring shader compilation\n");
+static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device device, bool cached,
+                                       bool guest = false) {
+    if ((cached || guest) && !HasSpirvFraming(code)) {
+        std::fprintf(stderr, "GPU: malformed SPIR-V, skipping shader module\n");
         return {};
     }
     thread_local std::vector<u32> patched;
-    if (PatchSharedAtomicShadow(code, patched)) {
+    if (LegacyShadowPatchEnabled() && PatchSharedAtomicShadow(code, patched)) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             std::printf("TLOU Xbox shadow fix: shared atomic append + reduction barriers applied "
@@ -244,7 +250,7 @@ static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device dev
             }
         }
         code = patched;
-    } else if (code.size() > 16) {
+    } else if (LegacyShadowPatchEnabled() && code.size() > 16) {
         // Not recognized: if this is the shadow shader (its name string), keep a copy to see why.
         static const std::array<u32, 3> name = [] {
             std::array<u32, 3> words{};
@@ -278,6 +284,13 @@ static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device dev
                      static_cast<int>(module_result));
         return {};
     }
+    // Guest programs can be retried. Keep the fatal path for device loss and
+    // required internal renderer shaders, whose callers cannot accept null.
+    if (guest && module_result != vk::Result::eErrorDeviceLost &&
+        (module_result != vk::Result::eSuccess || !module)) {
+        std::fprintf(stderr, "GPU: guest shader module rejected (%d)\n", int(module_result));
+        return {};
+    }
     ASSERT_MSG(module_result == vk::Result::eSuccess && module, "Failed to compile SPIR-V shader: {}",
                vk::to_string(module_result));
     return module;
@@ -285,6 +298,10 @@ static vk::ShaderModule CompileSPVImpl(std::span<const u32> code, vk::Device dev
 
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
     return CompileSPVImpl(code, device, false);
+}
+
+vk::ShaderModule TryCompileGuestSPV(std::span<const u32> code, vk::Device device) {
+    return CompileSPVImpl(code, device, false, true);
 }
 
 vk::ShaderModule TryCompileCachedSPV(std::span<const u32> code, vk::Device device) {

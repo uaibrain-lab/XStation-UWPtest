@@ -550,6 +550,9 @@ Value IREmitter::BufferAtomicIAdd(const Value& handle, const Value& address, con
 
 Value IREmitter::BufferAtomicISub(const Value& handle, const Value& address, const Value& value,
                                   BufferInstInfo info) {
+    if (value.Type() == Type::U64) {
+        return Inst(Opcode::BufferAtomicISub64, Flags{info}, handle, address, value);
+    }
     return Inst(Opcode::BufferAtomicISub32, Flags{info}, handle, address, value);
 }
 
@@ -601,16 +604,25 @@ Value IREmitter::BufferAtomicDec(const Value& handle, const Value& address, Buff
 
 Value IREmitter::BufferAtomicAnd(const Value& handle, const Value& address, const Value& value,
                                  BufferInstInfo info) {
+    if (value.Type() == Type::U64) {
+        return Inst(Opcode::BufferAtomicAnd64, Flags{info}, handle, address, value);
+    }
     return Inst(Opcode::BufferAtomicAnd32, Flags{info}, handle, address, value);
 }
 
 Value IREmitter::BufferAtomicOr(const Value& handle, const Value& address, const Value& value,
                                 BufferInstInfo info) {
+    if (value.Type() == Type::U64) {
+        return Inst(Opcode::BufferAtomicOr64, Flags{info}, handle, address, value);
+    }
     return Inst(Opcode::BufferAtomicOr32, Flags{info}, handle, address, value);
 }
 
 Value IREmitter::BufferAtomicXor(const Value& handle, const Value& address, const Value& value,
                                  BufferInstInfo info) {
+    if (value.Type() == Type::U64) {
+        return Inst(Opcode::BufferAtomicXor64, Flags{info}, handle, address, value);
+    }
     return Inst(Opcode::BufferAtomicXor32, Flags{info}, handle, address, value);
 }
 
@@ -621,6 +633,9 @@ Value IREmitter::BufferAtomicSwap(const Value& handle, const Value& address, con
 
 Value IREmitter::BufferAtomicCmpSwap(const Value& handle, const Value& address, const Value& vdata,
                                      const Value& cmp_value, BufferInstInfo info) {
+    if (vdata.Type() == Type::U64) {
+        return Inst(Opcode::BufferAtomicCmpSwap64, Flags{info}, handle, address, vdata, cmp_value);
+    }
     return Inst(Opcode::BufferAtomicCmpSwap32, Flags{info}, handle, address, vdata, cmp_value);
 }
 

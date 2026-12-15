@@ -14,11 +14,11 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 |---|---|---|---|
 | M0 | DET-001 P0 | Reconciliar runtime tuned com snapshot, registrar hashes e diff; build limpa, rota The Hostage, 3 boots, 27–30 FPS no X como referência histórica | Aberto: binário tuned e hardware não confirmados |
 | M0 | DET-018 P4 | Cinco boots com logs distintos e descarte do mais antigo no sexto | Código e regressão CI aprovados; console pendente |
-| M0 | DET-019 P4 | Isolar workarounds de outros títulos; listar imports não resolvidos | Denylist automática de God of War removida; auditoria dos demais workarounds/imports e console pendentes |
+| M0 | DET-019 P4 | Isolar workarounds de outros títulos; listar imports não resolvidos | Denylist automática removida. Patch de sombras herdado exige BB_SHADOW_FIX=1. Restam imports, outros workarounds e console |
 | M0 | DET-020 P4 | Documentação coerente com o mixer e com a validação real | Descrição de áudio corrigida; validação sonora pendente |
 | M1 | DET-002 P0 | Telemetria por segundo de memória UWP, FPS, p95/p99, pipelines e staging; 3 boots e rota Chapter 1 por 15 min, frio/quente | Aberto; verificar host existente antes de implementar |
 | M1 | DET-015 P3 | Afinidade ciente da topologia, log do retorno ou falha no S/X | Aberto |
-| M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial: regressões CPU e cache v69; GPU pendente |
+| M1/M3 | DET-009 P2 | Medir waveLaneCountMin/Max, Shader Model e validar wave64 no GPU; definir política | Parcial. Cache v74 (consolidação), regressões de IR e storage no lavapipe. Dozen e GPU do Series S pendentes |
 | M2 | DET-003 P1 | Investigar c0000374; ≥50 boots sem falha ou causa raiz corrigida e documentada | Hipótese herdada de GoW, não comprovada no Detroit |
 | M2 | DET-004 P1 | Não fechar após save normal; 10 saves seguidos, jogo continua | Código corrigido, regressão CI aprovada; console pendente |
 | M2 | DET-005 P1 | Save → fechar → reabrir → continuar; matar durante escrita; suspend/resume; exportação e reinstalação documentadas | Transações e metadados testados em CPU; ciclo de vida pendente |
@@ -37,7 +37,7 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 ## Evidências já versionadas
 
 - Audio3d: ec21f855; PCM estéreo, não áudio espacial validado.
-- Divergência, wave64/LDS: 3ef3ed7, 06c47b3, 053a18a, c4778e0, 489dfc7. Cache v69; testes IR simulados não são GPU tests.
+- Divergência, wave64/LDS: 3ef3ed7, 06c47b3, 053a18a, c4778e0, 489dfc7. Cache v69 à época. Testes de IR simulados em CPU.
 - DET-004: [bcc3dc76](https://github.com/uaibrain-lab/XStation-UWPtest/commit/bcc3dc76bd1fbf0ef54c35d81a50d7ac843c847d), [CI 49383768711](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49383768711).
 - DET-018: [00a1291](https://github.com/uaibrain-lab/XStation-UWPtest/commit/00a12912d271e615bc626fb8538fb8b050dbf967), [CI 49384539972](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49384539972).
 - DET-019: nesta revisão, remove-se a atribuição automática de BB_NO_CREATE_CS=3eac35c9 somente no entry CUSA08344, preservando override manual; regressão de isolamento adicionada ao CI existente.
@@ -63,12 +63,20 @@ DET-001 → DET-002 → DET-003/004/005/006 → DET-008/009/010 → DET-013/014 
 
 - DET-009: barreiras de controle LDS existentes encerram a janela de dependências, evitando novas barreiras redundantes; barreiras exclusivamente de memória não substituem o rendezvous. 19 casos C++ locais (11 anteriores e 8 novos), código anterior falha e corrigido passa; impacto GPU pendente.
 
-- DET-009: fallback U16 LDS usa leitura atômica e atualização mascarada AND/OR, preservando metades independentes do mesmo dword. 18 entrelaçamentos de escrita e 3 de leitura simulados em CPU; código anterior perde dados. Não fornece transação única para escritas concorrentes na mesma metade (race do convidado); validação GPU e fallback storage pendentes.
+- DET-009: fallback U16 LDS usa leitura atômica e atualização mascarada AND/OR, preservando metades independentes do mesmo dword. 18 entrelaçamentos de escrita e 3 de leitura simulados em CPU; código anterior perde dados. Não fornece transação única para escritas concorrentes na mesma metade (race do convidado); validação no Series S pendente.
+
+### Alterações consolidadas após DET-010
+
+- DET-009 — Storage U8/U16 usa palavras U32 e atualização atômica mascarada quando falta suporte nativo. A conversão de LDS para storage preserva o índice por largura, a base por workgroup, as barreiras e os operandos de 64 bits. O renderer verifica o tamanho e o mapeamento antes de usar a reserva.
+- DET-009 — Novas traduções DS incluem bytes, extensão de sinal e operações atômicas. Sem atomic64, apenas reduções LDS compatíveis e sem retorno observado usam duas metades de 32 bits. Uma operação incompatível ou um módulo rejeitado pode fazer o renderer omitir um draw ou dispatch, com possível perda visual. Falhas de compilação não entram no cache.
+- Validação local — 26 testes Python e regressão C++ do tradutor e da IR passaram. O spirv-val aceitou 14 módulos sintéticos para Vulkan 1.2. Em 224 execuções no lavapipe, os bytes lidos coincidiram com a referência. A integração preserva a correção de índices de ae939760 e o teste independente, adaptado à nova função. Cache v74. Faltam CI desta revisão consolidada, build UWP e validação de Dozen/DXIL no Xbox.
 
 ## Matriz de validação e coleta
 
 Em cada teste registrar modelo S/X, CUSA08344 v1.00, commit, hashes de runtime/Dozen/pacote, cache frio/quente, resolução interna/saída, duração/rota, FPS médio, p95/p99, pico e limite de memória, falhas e logs. Medir sem depurador quando relevante para limites de memória. QTEs: botão simples/segurado, mashing, analógico direcional/circular, swipe, inclinação, sacudida, diálogo cronometrado e combinações. Testar save interrompido com cópia de segurança, recuperação, suspend/resume e reinstalação. Sem apagar saves reais. Repetir cenas dinâmicas e medir hitches em 3 passagens.
 
 ## Próxima execução
+
+Em The Hostage, identificar rejeições de shaders em `vk_pipeline_cache.cpp` (`TranslateModule`) e verificar se exigem atomic64 com retorno observado ou compare-and-swap. Para cada falha, reproduzir a sequência mínima no tradutor e comparar memória e valores retornados com a referência. Exigir zero draws ou dispatches omitidos por essas rejeições na rota fria e quente.
 
 DET-002: verificar a instrumentação existente em source/game_app.cpp e renderer; acrescentar somente o que falta para memória UWP e associação com frametime. DET-015 e DET-019 (imports e demais workarounds) podem avançar enquanto hardware não estiver acessível. Usar testes focais e reservar builds completos para baseline e marcos reais. Ao não restar trabalho útil sem hardware/dump, registrar uma ação concreta para retomada e pausar. Sem prometer prazos ou publicar release. Após Detroit aprovado, seguir a fila sequencial The Last of Us Remastered → God of War (2018), em branches isoladas e apps independentes; nenhuma migração antes do aceite.

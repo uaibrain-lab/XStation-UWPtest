@@ -20,8 +20,10 @@ u32 ShiftRightLogical(u32 a,u32 b){return a>>b;}
 '''
 helper_code = helper.group(0) if helper else 'static IR::Type SharedAccessType(const IR::Inst&){return IR::Type::Void;}'
 # Run the exact address expression along with its width-specific setup.
-start = s.find('            const IR::U32 byte_address')
-prelude = s[start:s.index('            const IR::U32 address',start)] if start != -1 else ''
+byte_setup = re.search(r'const IR::U32 byte_address\s*=\s*.+?;', s).group(0)
+shift_setup = re.search(r'const u32 shift\s*=\s*.+?;', s).group(0)
+# LowerSharedAccess receives the byte address after the per-workgroup offset.
+prelude = byte_setup + '\nconst auto type = SharedAccessType(inst);\n' + shift_setup + '\n'
 tail = '''
 int main(){
   using O=IR::Opcode;

@@ -171,15 +171,19 @@ Id BufferAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
     return (ctx.*atomic_func)(ctx.U32[1], ptr, scope, semantics, semantics, value, cmp_value);
 }
 
-Id BufferAtomicU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
-                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
-    if (ctx.IsNullBuffer(handle)) return ctx.u64_zero_value;
+Id BufferAtomicPointerU64(EmitContext& ctx, u32 handle, Id address) {
     const auto& buffer = ctx.buffers[handle];
     if (const Id offset = buffer.Offset(PointerSize::B64); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
     const auto [id, pointer_type] = buffer.Alias(PointerType::U64);
-    const Id ptr = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address);
+    return ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, address);
+}
+
+Id BufferAtomicU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
+                   Id (Sirit::Module::*atomic_func)(Id, Id, Id, Id, Id)) {
+    if (ctx.IsNullBuffer(handle)) return ctx.u64_zero_value;
+    const Id ptr = BufferAtomicPointerU64(ctx, handle, address);
     const auto [scope, semantics]{AtomicArgs(ctx)};
     return (ctx.*atomic_func)(ctx.U64, ptr, scope, semantics, value);
 }
@@ -222,6 +226,13 @@ Id ImageAtomicU32CmpSwap(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords
     return type.value == ctx.U32[1].value ? old : ctx.OpBitcast(ctx.U32[1], old);
 }
 } // Anonymous namespace
+
+void StorePackedBuffer(EmitContext& ctx, Id ptr, Id value, Id shift, Id bits) {
+    // Retry with the latest neighbors, preserving independent writes to the same dword.
+    AtomicUpdateU32(ctx, ptr, [&](Id previous) {
+        return ctx.OpBitFieldInsert(ctx.U32[1], previous, value, shift, bits);
+    });
+}
 
 Id EmitSharedAtomicIAdd32(EmitContext& ctx, Id offset, Id value) {
     return SharedAtomicU32(ctx, offset, value, &Sirit::Module::OpAtomicIAdd);
@@ -331,6 +342,10 @@ Id EmitBufferAtomicISub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addre
     return BufferAtomicU32(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicISub);
 }
 
+Id EmitBufferAtomicISub64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    return BufferAtomicU64(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicISub);
+}
+
 Id EmitBufferAtomicSMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU32(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicSMin);
 }
@@ -393,12 +408,24 @@ Id EmitBufferAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id addres
     return BufferAtomicU32(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicAnd);
 }
 
+Id EmitBufferAtomicAnd64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    return BufferAtomicU64(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicAnd);
+}
+
 Id EmitBufferAtomicOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU32(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicOr);
 }
 
+Id EmitBufferAtomicOr64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    return BufferAtomicU64(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicOr);
+}
+
 Id EmitBufferAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
     return BufferAtomicU32(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicXor);
+}
+
+Id EmitBufferAtomicXor64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
+    return BufferAtomicU64(ctx, inst, handle, address, value, &Sirit::Module::OpAtomicXor);
 }
 
 Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
@@ -409,6 +436,14 @@ Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id ad
                              Id cmp_value) {
     return BufferAtomicU32CmpSwap(ctx, inst, handle, address, value, cmp_value,
                                   &Sirit::Module::OpAtomicCompareExchange);
+}
+
+Id EmitBufferAtomicCmpSwap64(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value,
+                             Id cmp_value) {
+    if (ctx.IsNullBuffer(handle)) return ctx.u64_zero_value;
+    const Id ptr = BufferAtomicPointerU64(ctx, handle, address);
+    const auto [scope, semantics] = AtomicArgs(ctx);
+    return ctx.OpAtomicCompareExchange(ctx.U64, ptr, scope, semantics, semantics, value, cmp_value);
 }
 
 Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,

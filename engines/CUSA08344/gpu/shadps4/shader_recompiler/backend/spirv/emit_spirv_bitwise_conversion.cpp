@@ -57,6 +57,10 @@ static std::array<Id, num_components> ExtractComposite(EmitContext& ctx, const V
 }
 
 Id EmitBitCastU16F16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        const Id pair = ctx.OpCompositeConstruct(ctx.F16[2], value, value);
+        return ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpBitcast(ctx.U32[1], pair), ctx.ConstU32(0xffffU));
+    }
     return ctx.OpBitcast(ctx.U16, value);
 }
 
@@ -65,6 +69,9 @@ Id EmitBitCastU32F32(EmitContext& ctx, Id value) {
 }
 
 Id EmitBitCastF16U16(EmitContext& ctx, Id value) {
+    if (!ctx.profile.support_int16) {
+        return ctx.OpCompositeExtract(ctx.F16[1], ctx.OpBitcast(ctx.F16[2], value), 0U);
+    }
     return ctx.OpBitcast(ctx.F16[1], value);
 }
 

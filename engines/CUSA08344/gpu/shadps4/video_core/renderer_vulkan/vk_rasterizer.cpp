@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <xxhash.h>
+#include <algorithm>
 #include <mutex>
 #include <map>
 #include <unordered_set>
@@ -532,6 +533,24 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return false;
 }
 
+// A packed byte/halfword at the end of a descriptor still accesses a full dword.
+// Extend only the Vulkan view, never the guest copy, dirty range or writeback.
+static u64 StorageViewSize(const Instance& instance, const Shader::BufferResource& desc,
+                           u64 size, u64 available) {
+    if ((size & 3U) == 0 || desc.IsSpecial()) {
+        return size;
+    }
+    using Shader::IR::Type;
+    if ((!instance.IsShaderInt8Supported() && True(desc.used_types & Type::U8)) ||
+        (!instance.IsStorageBuffer16Supported() && True(desc.used_types & Type::U16))) {
+        const u64 padded = (size + 3U) & ~u64{3};
+        if (padded >= size && padded <= available && padded <= instance.MaxStorageBufferRange()) {
+            return padded;
+        }
+    }
+    return size;
+}
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -548,7 +567,8 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
-        const auto offset = constant_ring->Allocate(size, alignment);
+        const u64 view_size = StorageViewSize(instance, stage.buffers[index], size, ~u64{0});
+        const auto offset = constant_ring->Allocate(view_size, alignment);
         if (!offset) {
             return;
         }
@@ -558,7 +578,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         } else {
             memory->CopySparseMemory(address, dst, size);
         }
-        constant_ring->Flush(*offset, size);
+        if (view_size > size) {
+            std::memset(dst + size, 0, view_size - size);
+        }
+        constant_ring->Flush(*offset, view_size);
         out.push_back({index, static_cast<u32>(size), *offset, address});
     };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
@@ -2043,7 +2066,7 @@ bool Rasterizer::TryDispatchBatch(std::span<const AmdGpu::ComputeProgram> jobs) 
     push_data = MakeUserData(Regs());
     stage.PushUd(binding, push_data);
 
-    const u64 alignment = instance.StorageMinAlignment();
+    const u64 alignment = std::max<u64>(4, instance.StorageMinAlignment());
     const u32 stride =
         Shader::BatchTable::Offsets + num_buffers + Shader::NUM_USER_DATA_REGS + flat_size;
     std::array<u64, MaxBuffers> window_adjust{};
@@ -2081,7 +2104,9 @@ bool Rasterizer::TryDispatchBatch(std::span<const AmdGpu::ComputeProgram> jobs) 
             }
             const u64 offset_aligned = Common::AlignDown(offset, alignment);
             window_adjust[i] = offset - offset_aligned;
-            buffer_infos.emplace_back(buffer->Handle(), offset_aligned, span + window_adjust[i]);
+            const u64 view_size = StorageViewSize(instance, desc, span + window_adjust[i],
+                                                  buffer->SizeBytes() - offset_aligned);
+            buffer_infos.emplace_back(buffer->Handle(), offset_aligned, view_size);
             bound_buffers.emplace_back(buffer, offset, static_cast<u32>(span), desc.is_written);
             needs_barrier |= runtime.IsBufferAccessed(buffer, offset, span, desc.is_written);
         }
@@ -2383,10 +2408,49 @@ void Rasterizer::JoinBindHelper(void* context) {
 /// bbport (BB_FRAME_STATS): BindResources is binding a compute dispatch (BbStats::BindLaps).
 static thread_local bool compute_bind_timing = false;
 
+// Size in bytes, limited by both the actual allocation and the descriptor range.
+// Check before each multiply: NumWorkgroups() and the old product both wrapped at 32 bits.
+static bool PrepareSharedStorage(const auto& cs, auto& stream, u64 max_range, u64 alignment,
+                                 vk::DescriptorBufferInfo& out) {
+    const u64 limit = std::min<u64>(stream.SizeBytes(), max_range);
+    u64 bytes = cs.SharedMemSize();
+    if (!bytes) {
+        return false;
+    }
+    for (const u32 dim : {cs.dim_x, cs.dim_y, cs.dim_z}) {
+        if (!dim || bytes > limit / dim) {
+            return false;
+        }
+        bytes *= dim;
+    }
+    const auto [data, offset] = stream.Map(bytes, alignment);
+    if (!data) {
+        return false;
+    }
+    std::memset(data, 0, bytes);
+    stream.Commit();
+    out = vk::DescriptorBufferInfo{stream.Handle(), offset, bytes};
+    return true;
+}
+
 bool Rasterizer::BindResources(const Pipeline* pipeline) {
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
+    }
+    // Reserve before touching any guest bindings. A failed spill must not mark
+    // buffers written or invalidate aliased textures for a dispatch we cannot run.
+    vk::DescriptorBufferInfo shared_storage{};
+    if (pipeline->IsCompute()) {
+        const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+        if (std::ranges::any_of(cs.buffers, [](const auto& desc) {
+                return desc.buffer_type == Shader::BufferType::SharedMemory;
+            }) && !PrepareSharedStorage(CsRegs(), buffer_cache.GetStreamBuffer(),
+                                        instance.MaxStorageBufferRange(),
+                                        instance.StorageMinAlignment(), shared_storage)) {
+            LOG_ERROR(Render_Vulkan, "Cannot bind LDS storage for compute shader {:#x}", cs.pgm_hash);
+            return false;
+        }
     }
     compute_bind_timing = BbStats::enabled && pipeline->IsCompute();
     BbStats::BindLaps bind_laps{compute_bind_timing};
@@ -2445,7 +2509,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
             bind_laps.Mark(0);
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            BindBuffers(*stage, prepared, binding, push_data, set_write_index, shared_storage);
             bind_laps.last = std::chrono::steady_clock::now();
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             bind_laps.Mark(5);
@@ -2968,8 +3032,9 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* prepared,
                              Shader::Backend::Bindings& binding,
-                             Shader::PushData& push_data, u32& write_index) {
-    const u64 alignment = instance.StorageMinAlignment();
+                             Shader::PushData& push_data, u32& write_index,
+                             const vk::DescriptorBufferInfo& shared_storage) {
+    const u64 alignment = std::max<u64>(4, instance.StorageMinAlignment());
     BbStats::BindLaps laps{compute_bind_timing};
     // BB_FRAME_STATS: buffers bound as by the previous compute dispatch of the same shader.
     struct PreviousBinding {
@@ -3002,7 +3067,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 }
                 push_data.AddOffset(binding.buffer, 0);
             }
-            buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring->size);
+            buffer_infos.emplace_back(constant_ring->Handle(), ring->offset,
+                                      StorageViewSize(instance, desc, ring->size, ~u64{0}));
         } else if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -3045,13 +3111,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::SharedMemory) {
-                auto& lds_buffer = buffer_cache.GetStreamBuffer();
-                const auto& cs_program = CsRegs();
-                const auto lds_size = cs_program.SharedMemSize() * cs_program.NumWorkgroups();
-                const auto [data, offset] = lds_buffer.Map(lds_size, alignment);
-                std::memset(data, 0, lds_size);
-                lds_buffer.Commit();
-                buffer_infos.emplace_back(lds_buffer.Handle(), offset, lds_size);
+                buffer_infos.push_back(shared_storage);
             } else {
                 UNREACHABLE_MSG("Unexpected buffer type {}", u32(desc.buffer_type));
             }
@@ -3202,7 +3262,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                 stage.pgm_hash);
                 }
                 push_data.AddOffset(binding.buffer, adjust);
-                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
+                const u64 view_size = StorageViewSize(instance, desc, size + adjust,
+                                                      buffer->SizeBytes() - offset_aligned);
+                buffer_infos.emplace_back(buffer->Handle(), offset_aligned, view_size);
                 bound_buffers.emplace_back(buffer, offset, size, desc.is_written);
                 if (desc.is_written) {
                     laps.Mark(4);
