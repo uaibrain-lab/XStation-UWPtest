@@ -32,6 +32,7 @@
 #include "video_core/renderer_vulkan/vk_cached_shader.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_skipped_work.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -677,6 +678,29 @@ const GraphicsPipeline* Usable(const GraphicsPipeline* pipeline) {
 }
 } // namespace
 
+namespace SkippedWork {
+void Record(Cause cause, u64 hash) {
+    auto& tracker = Global();
+    const bool first = tracker.Record(cause, hash);
+    const char* what = cause == Cause::ShaderRejected ? "shader" : "pipeline";
+    if (first) {
+        LOG_ERROR(Render_Vulkan, "Skipped GPU work: no usable {} {:#x}; its draws/dispatches are "
+                                 "dropped",
+                  what, hash);
+    }
+    if (Strict()) {
+        ASSERT_MSG(false, "BB_STRICT: GPU work dropped for {} {:#x}", what, hash);
+    }
+    if (tracker.ReportDue(Tracker::Clock::now())) {
+        const auto t = tracker.Snapshot();
+        LOG_WARNING(Render_Vulkan,
+                    "Skipped GPU work so far: {} draws/dispatches without a shader ({} programs), "
+                    "{} without a driver pipeline ({} pipelines)",
+                    t.skips[0], t.distinct[0], t.skips[1], t.distinct[1]);
+    }
+}
+} // namespace SkippedWork
+
 void PipelineCache::FinishAsyncBuilds() {
     async_seen = async_done.load(std::memory_order_acquire);
     std::erase_if(async_builds, [this](AsyncBuild& build) {
@@ -942,6 +966,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         if (!it.value()->IsValid()) {
             it.value().reset();
             sel.fetch_shader.reset();
+            SkippedWork::Record(SkippedWork::Cause::DriverFailed, pipeline_hash);
             return nullptr;
         }
 
@@ -958,6 +983,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             }
         }
         sel.fetch_shader.reset();
+    } else if (!it->second) {
+        // Known failed key (emptied above or by FinishAsyncBuilds): this draw is dropped too.
+        SkippedWork::Record(SkippedWork::Cause::DriverFailed,
+                            std::hash<GraphicsPipelineKey>{}(sel.graphics_key));
+        return nullptr;
     }
     return Usable(it->second.get());
 }
@@ -979,6 +1009,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         // bbport: as for graphics pipelines, kept empty and not saved.
         if (!it.value()->IsValid()) {
             it.value().reset();
+            SkippedWork::Record(SkippedWork::Cause::DriverFailed, pipeline_hash);
             return nullptr;
         }
         RegisterPipelineData(compute_key, sdata);
@@ -989,6 +1020,10 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             auto& m = sel.modules[0];
             module_related_pipelines[m].emplace_back(compute_key);
         }
+    } else if (!it->second) {
+        SkippedWork::Record(SkippedWork::Cause::DriverFailed,
+                            std::hash<ComputePipelineKey>{}(compute_key));
+        return nullptr;
     }
     return it->second.get();
 }
@@ -1609,6 +1644,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, first_idx, binding);
         if (!module) {
+            SkippedWork::Record(SkippedWork::Cause::ShaderRejected, params.hash);
             return {};
         }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
@@ -1669,6 +1705,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
         if (!module) {
+            SkippedWork::Record(SkippedWork::Cause::ShaderRejected, params.hash);
             return {};
         }
 
