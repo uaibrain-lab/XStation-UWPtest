@@ -59,9 +59,19 @@ IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program) {
     return extra_atomic_types;
 }
 
-// Dozen lacks 64-bit atomics. A reduction using just one commutative operation
-// and no returned values only needs its final value after synchronization. Never
-// split CAS, observed results, mixed atomics or GDS shared across dispatches.
+// Addition and subtraction share the same commutative modulo-2^64 reduction:
+// subtracting x is adding -x. Other families must not be mixed.
+static bool IsAdditiveReduction(IR::Opcode op) {
+    return op == IR::Opcode::SharedAtomicIAdd64 || op == IR::Opcode::SharedAtomicISub64;
+}
+
+static bool SameReductionFamily(IR::Opcode a, IR::Opcode b) {
+    return a == b || (IsAdditiveReduction(a) && IsAdditiveReduction(b));
+}
+
+// Dozen lacks 64-bit atomics. An unobserved reduction using compatible operations
+// only needs its final value after synchronization. Never split CAS, observed
+// results, incompatible atomic families or GDS shared across dispatches.
 static void LowerUnobservedReductions(IR::Program& program) {
     using Op = IR::Opcode;
     Op reduction = Op::Void;
@@ -71,7 +81,8 @@ static void LowerUnobservedReductions(IR::Program& program) {
             if (op < Op::SharedAtomicIAdd32 || op > Op::SharedAtomicCmpSwap64) {
                 continue;
             }
-            if (inst.Flags<bool>() || inst.HasUses() || (reduction != Op::Void && op != reduction)) {
+            if (inst.Flags<bool>() || inst.HasUses() ||
+                (reduction != Op::Void && !SameReductionFamily(op, reduction))) {
                 return;
             }
             if (op != Op::SharedAtomicIAdd64 && op != Op::SharedAtomicISub64 &&
@@ -87,20 +98,21 @@ static void LowerUnobservedReductions(IR::Program& program) {
     }
     for (auto* block : program.blocks) {
         for (auto& inst : block->Instructions()) {
-            if (inst.GetOpcode() != reduction) {
+            const Op op = inst.GetOpcode();
+            if (!SameReductionFamily(op, reduction)) {
                 continue;
             }
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             const IR::U32 base = ir.BitwiseAnd(IR::U32{inst.Arg(0)}, ir.Imm32(~7U));
             const IR::U32 upper = ir.IAdd(base, ir.Imm32(4U));
             const IR::U64 value{inst.Arg(1)};
-            const IR::U64 operand = reduction == Op::SharedAtomicISub64
+            const IR::U64 operand = op == Op::SharedAtomicISub64
                                         ? IR::U64{ir.ISub(ir.Imm64(u64{0}), value)}
                                         : value;
             const auto pair = ir.UnpackUint2x32(operand);
             const IR::U32 lo{ir.CompositeExtract(pair, 0)};
             const IR::U32 hi{ir.CompositeExtract(pair, 1)};
-            switch (reduction) {
+            switch (op) {
             case Op::SharedAtomicISub64:
             case Op::SharedAtomicIAdd64: {
                 // The fetch-add returns the unique pre-add low word. Its carry

@@ -2,6 +2,7 @@
 // Link the production IR and lowering pass. Only platform logging/assert hooks are local.
 #include <cassert>
 #include <cstdio>
+#include <iterator>
 #include "shader_recompiler/frontend/translate/translate.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
 #include "shader_recompiler/profile.h"
@@ -246,6 +247,55 @@ static void CheckReduction(O op, O narrow, bool observed, bool mixed, bool nativ
     assert(count == 2);
 }
 
+// Mixed ADD/SUB is one additive family. Check both orderings and carry/borrow
+// against the original modulo-2^64 result, without accepting observed or GDS atomics.
+static void CheckMixedAdditiveReduction(bool reverse, bool observed, bool gds,
+                                        bool incompatible, bool native) {
+    Common::ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    Info info{};
+    info.hw_stage = HwStage::Compute;
+    IR::Program program{info};
+    program.blocks.push_back(&block);
+    Profile profile{};
+    profile.supports_shared_int64_atomics = native;
+    constexpr u64 delta = 0x12345678fffffffeULL;
+    constexpr u64 subtract = 0xfedcba9800000003ULL;
+    const O first = reverse ? O::SharedAtomicISub64 : O::SharedAtomicIAdd64;
+    const O second = incompatible ? O::SharedAtomicXor64 :
+                     reverse ? O::SharedAtomicIAdd64 : O::SharedAtomicISub64;
+    block.AppendNewInst(first, {V{24u}, V{reverse ? subtract : delta}});
+    block.AppendNewInst(second, {V{24u}, V{reverse ? delta : subtract}});
+    if (gds)
+        std::next(block.begin())->SetFlags(true);
+    if (observed)
+        block.AppendNewInst(O::UnpackUint2x32, {V{&*block.begin()}});
+    Optimization::SharedMemorySimplifyPass(program, profile);
+    if (observed || gds || incompatible || native) {
+        assert(block.begin()->GetOpcode() == first);
+        return;
+    }
+    for (u64 initial : {u64{0}, u64{1}, u64{0xffffffff}, u64{0xffffffffffffffffULL}}) {
+        u32 lo = u32(initial), hi = u32(initial >> 32), old = 0;
+        int count = 0;
+        for (auto& inst : block.Instructions()) {
+            assert(inst.GetOpcode() != first && inst.GetOpcode() != second);
+            if (inst.GetOpcode() != O::SharedAtomicIAdd32)
+                continue;
+            assert(Eval(inst.Arg(0), 0) == 24 + 4 * (count % 2));
+            if (count % 2 == 0) {
+                old = lo;
+                lo += Eval(inst.Arg(1), 0, old);
+            } else {
+                hi += Eval(inst.Arg(1), 0, old);
+            }
+            ++count;
+        }
+        assert(count == 4);
+        assert((u64(hi) << 32 | lo) == initial + delta - subtract);
+    }
+}
+
 static void CheckAtomic(DS opcode, O expected, int outputs) {
     Common::ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
@@ -299,7 +349,14 @@ static void CheckDataShare() {
         for (int choice = 0; choice < 4; ++choice)
             CheckReduction(wide, narrow, choice == 1, choice == 2, choice == 3);
     }
-    std::puts("PASS: 32 DS subword translations, 20 atomic translations and 20 reduction policies");
+    for (bool reverse : {false, true}) {
+        CheckMixedAdditiveReduction(reverse, false, false, false, false);
+        CheckMixedAdditiveReduction(reverse, true, false, false, false);
+        CheckMixedAdditiveReduction(reverse, false, true, false, false);
+        CheckMixedAdditiveReduction(reverse, false, false, true, false);
+        CheckMixedAdditiveReduction(reverse, false, false, false, true);
+    }
+    std::puts("PASS: 32 DS subword translations, 20 atomic translations, 20 reduction policies and 10 mixed-additive cases");
 }
 
 int main() {
