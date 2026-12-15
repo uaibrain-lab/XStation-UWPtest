@@ -1689,19 +1689,12 @@ void BbSubmitRingDump(u64 gpu_tick, u64 waited_tick) {
 }
 
 static bool SkipComputeHash(const ComputePipeline* pipeline) {
-    // God of War port (2026-11-04): by default the two compute shaders Dozen on the PC cannot
-    // build (ErrorOutOfHostMemory, their dispatches always skipped there, picture right). The
-    // Xbox's D3D12 builds cs 0x38c7b95b and its first dispatch hung the GPU (0x887a0006, 4 s into
-    // boot, xbox-boot1snap / boot2oldsnap with either Dozen). BB_SKIP_CS_HASH replaces the list
-    // (empty: none).
+    // Detroit has no default skip list. Keep explicit diagnostic overrides only.
     static const std::string list = [] {
         const char* env = std::getenv("BB_SKIP_CS_HASH");
-        return "," + std::string{env ? env : "38c7b95b,5fe5af59,c78d8517"} + ",";
+        return "," + std::string{env ? env : ""} + ",";
     }();
-    if (list.size() <= 2) {
-        return false;
-    }
-    if (list.empty() || !pipeline) {
+    if (list.size() <= 2 || !pipeline) {
         return false;
     }
     const auto hash =

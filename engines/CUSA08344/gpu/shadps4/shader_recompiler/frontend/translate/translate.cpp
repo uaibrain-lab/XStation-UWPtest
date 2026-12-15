@@ -1233,6 +1233,9 @@ void Translator::Translate(IR::Block* block, u32 start_pc, IR::Condition cond,
         }
 
         TranslateInstruction(inst);
+        if (info.translation_failed) {
+            return; // Do not translate subsequent instructions using incomplete IR.
+        }
     }
     if (cond != IR::Condition::True && cond != IR::Condition::False) {
         block->branch_cond = ir.ConditionRef(ir.Condition(cond));

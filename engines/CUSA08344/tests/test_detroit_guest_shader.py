@@ -95,3 +95,43 @@ with tempfile.TemporaryDirectory() as tmp:
                              cwd=tmp, env=env, capture_output=True, text=True)
         assert run.returncode == 0, run.stderr
 print('PASS: atomics feature matrix, rejection/retry, device loss, publication and legacy opt-in')
+
+# Explicitly unsupported guest code must take the ordinary rejection path,
+# not a process-wide assert. Internal asserts are intentionally unchanged.
+recompiler_h = (gpu / 'shader_recompiler/recompiler.h').read_text()
+recompiler_cpp = (gpu / 'shader_recompiler/recompiler.cpp').read_text()
+translator = (gpu / 'shader_recompiler/frontend/translate/translate.cpp').read_text()
+raster = (base / 'vk_rasterizer.cpp').read_text()
+guard = recompiler_h[recompiler_h.index('struct TranslationRejected'):
+                     recompiler_h.index('struct Pools')]
+assert 'RejectFailedTranslation(code.empty());' in recompiler_cpp
+assert recompiler_cpp.count('RejectFailedTranslation(program.info.translation_failed);') == 2
+assert 'ASSERT_MSG(!program.info.translation_failed' not in recompiler_cpp
+assert 'if (info.translation_failed)' in translator
+assert 'catch (const Shader::TranslationRejected&)' in cache
+failure = cache[cache.index('catch (const Shader::TranslationRejected&)'):]
+assert failure.index('spv.clear();') < failure.index('return {};')
+assert failure.index('return {};') < failure.index('TryCompileGuestSPV(')
+skip = raster[raster.index('static bool SkipComputeHash('):
+              raster.index('void Rasterizer::DispatchDirect(')]
+assert 'env ? env : ""' in skip
+for inherited in ('38c7b95b', '5fe5af59', 'c78d8517'):
+    assert inherited not in skip
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / 'translation_rejection.cpp'
+    src.write_text('#include <cassert>\nnamespace Shader {\n' + guard + r"""
+}
+int main() {
+    int rejected = 0;
+    for (int i = 0; i < 4; ++i) {
+        try { Shader::RejectFailedTranslation(i % 2 == 0); }
+        catch (const Shader::TranslationRejected&) { ++rejected; }
+    }
+    assert(rejected == 2);
+    Shader::RejectFailedTranslation(false);
+}
+""")
+    exe = src.with_suffix('')
+    subprocess.run([os.getenv('CXX','c++'), '-std=c++20', src, '-o', exe], check=True)
+    subprocess.run([exe], check=True)
+print('PASS: explicit translation rejection, repeated retry and Detroit-only skip default')

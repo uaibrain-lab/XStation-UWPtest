@@ -1419,15 +1419,23 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info, Shader::Runt
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-    const auto ir_program = Shader::TranslateProgram(code, job_pools, info, runtime_info, profile);
-    // SetupCapabilities asserts on missing Int64Atomics. Dozen can expose
-    // shaderInt64 without supporting atomic operations on either storage class.
-    if (!SupportsShaderAtomics(info, profile)) {
-        LOG_ERROR(Render_Vulkan, "Shader {:#x} needs unsupported 64-bit atomics (buffer {}, LDS {})",
-                  info.pgm_hash, info.uses_buffer_int64_atomics, info.uses_shared_int64_atomics);
+    try {
+        const auto ir_program = Shader::TranslateProgram(code, job_pools, info, runtime_info, profile);
+        // SetupCapabilities asserts on missing Int64Atomics. Dozen can expose
+        // shaderInt64 without supporting atomic operations on either storage class.
+        if (!SupportsShaderAtomics(info, profile)) {
+            LOG_ERROR(Render_Vulkan, "Shader {:#x} needs unsupported 64-bit atomics (buffer {}, LDS {})",
+                      info.pgm_hash, info.uses_buffer_int64_atomics, info.uses_shared_int64_atomics);
+            return {};
+        }
+        spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    } catch (const Shader::TranslationRejected&) {
+        // No module or cache entry is published. Pools are reset by the next translation.
+        spv.clear();
+        LOG_ERROR(Render_Vulkan, "Guest translation rejected shader {:#x} permutation {}",
+                  info.pgm_hash, perm_idx);
         return {};
     }
-    spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
     // Detroit (2026-11-08): compute shaders that rely on GCN's 64 lanes, replaced by plain loops with
     // the same interface (tools/build_wave_cs.py). BB_WAVE_CS=0: the translated ones. Their running
     // total of the tile light counts broke on 32-lane GPUs: screen-fixed dark blocks in chapter 1.

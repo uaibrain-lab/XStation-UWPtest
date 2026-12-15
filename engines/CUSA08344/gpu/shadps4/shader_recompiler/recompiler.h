@@ -12,6 +12,14 @@ namespace Shader {
 struct Profile;
 struct RuntimeInfo;
 
+// An explicitly unsupported guest instruction is not an internal invariant failure.
+struct TranslationRejected {};
+inline void RejectFailedTranslation(bool failed) {
+    if (failed) {
+        throw TranslationRejected{};
+    }
+}
+
 struct Pools {
     static constexpr u32 InstPoolSize = 8192;
     static constexpr u32 BlockPoolSize = 32;
