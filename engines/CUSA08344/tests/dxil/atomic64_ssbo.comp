@@ -1,0 +1,21 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 64-bit storage-buffer atomics as the Detroit recompiler emits them (ADD/SUB/AND/OR/XOR/MIN/MAX/CMPSWAP).
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) buffer Data { uint64_t v[]; };
+layout(std430, set = 0, binding = 1) buffer Signed { int64_t s[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint64_t a = atomicAdd(v[0], uint64_t(i) << 33);
+    uint64_t b = atomicAnd(v[1], ~a);
+    uint64_t c = atomicOr(v[2], b);
+    uint64_t d = atomicXor(v[3], c);
+    uint64_t e = atomicMin(v[4], d);
+    uint64_t f = atomicMax(v[5], e);
+    int64_t g = atomicMin(s[0], int64_t(f));
+    g = atomicMax(s[1], g);
+    uint64_t h = atomicCompSwap(v[7], f, f + 1ul);
+    v[8 + i] = a ^ b ^ c ^ d ^ e ^ f ^ h ^ uint64_t(g);
+}

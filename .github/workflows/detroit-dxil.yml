@@ -1,0 +1,58 @@
+name: Detroit offline DXIL check
+# Driver-compiler evidence only: valid DXIL here does not prove the console's D3D12 accepts it.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'graphics/mesa/common/src/microsoft/compiler/**'
+      - 'graphics/mesa/titles/CUSA08344/**'
+      - 'engines/CUSA08344/tests/dxil/**'
+      - 'build/check-dxil.sh'
+      - '.github/workflows/detroit-dxil.yml'
+permissions:
+  contents: read
+concurrency:
+  group: detroit-dxil-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  dxil:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DXC_TAG: v1.8.2502
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config python3-venv bison flex glslang-tools zlib1g-dev curl xz-utils
+          python3 -m venv "$RUNNER_TEMP/mesa-tools"
+          "$RUNNER_TEMP/mesa-tools/bin/pip" install -r graphics/mesa/requirements.txt
+      - name: Fetch Microsoft DXC (validator)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dxc"
+          gh release download "$DXC_TAG" -R microsoft/DirectXShaderCompiler -p 'linux_dxc_*.tar.gz' -D "$RUNNER_TEMP"
+          sha256sum "$RUNNER_TEMP"/linux_dxc_*.tar.gz | tee dxc-sha256.txt
+          tar -xzf "$RUNNER_TEMP"/linux_dxc_*.tar.gz -C "$RUNNER_TEMP/dxc"
+      - name: Build spirv2dxil and validate Detroit shaders
+        run: |
+          set -o pipefail
+          export PATH="$RUNNER_TEMP/mesa-tools/bin:$PATH"
+          mkdir -p out
+          DXC_DIR="$RUNNER_TEMP/dxc" MESON="$RUNNER_TEMP/mesa-tools/bin/meson" bash build/check-dxil.sh 2>&1 | tee out/detroit-dxil.log
+      - name: Upload DXIL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: detroit-dxil-evidence
+          path: |
+            out/detroit-dxil.log
+            out/dxil/out/
+            out/dxil/spirv2dxil-help.txt
+            dxc-sha256.txt
+          if-no-files-found: warn
+          retention-days: 7
