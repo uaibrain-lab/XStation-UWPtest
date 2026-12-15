@@ -17,7 +17,7 @@ using u32 = uint32_t;
 namespace IR {
 enum class Opcode {Other, LoadSharedU16, LoadSharedU32, LoadSharedU64,
     SharedAtomicIAdd32, SharedAtomicCmpSwap64, WriteSharedU16, WriteSharedU32,
-    WriteSharedU64, Barrier};
+    WriteSharedU64, Barrier, WorkgroupMemoryBarrier, DeviceMemoryBarrier};
 struct Inst {
     Opcode op;
     bool flags = false;
@@ -69,8 +69,17 @@ int main(){
     check({{W},{A,true}}, {W,A,B});
     check({{A,true}}, {A});
     check({{C}}, {C,B});
+    const auto M=O::WorkgroupMemoryBarrier, D=O::DeviceMemoryBarrier;
+    check({{W},{B},{R}}, {W,B,R,B});
+    check({{R},{B},{W}}, {R,B,W,B});
+    check({{A},{B},{C}}, {A,B,C,B});
+    check({{W},{B}}, {W,B});
+    check({{A},{B},{O::Other}}, {A,B,O::Other});
+    check({{B},{R},{B}}, {B,R,B});
+    check({{W},{M},{R}}, {W,M,B,R,B});
+    check({{R},{D},{A}}, {R,D,B,A,B});
 }
 ''')
     subprocess.run([os.environ.get('CXX','c++'),'-std=c++17',str(c),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,cwd=tmp)
-print('PASS: LDS atomic read/write hazards, consecutive atomics, regular access and GDS exclusion')
+print('PASS: LDS atomic read/write hazards, consecutive atomics, regular access, GDS exclusion and existing control barriers')

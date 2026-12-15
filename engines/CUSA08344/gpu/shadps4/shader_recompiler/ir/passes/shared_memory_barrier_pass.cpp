@@ -39,6 +39,12 @@ static void EmitBarrierInBlock(IR::Block* block) {
     BarrierAction action{};
     for (IR::Inst& inst : block->Instructions()) {
         const auto opcode = inst.GetOpcode();
+        // An existing workgroup control barrier already completes pending LDS
+        // accesses. Memory-only barriers do not rendezvous all invocations.
+        if (opcode == IR::Opcode::Barrier) {
+            action = BarrierAction::None;
+            continue;
+        }
         // LDS atomics read the old value and write the new one. Treat them as
         // both kinds of access, not just stores, across physical subgroups.
         if (opcode >= IR::Opcode::SharedAtomicIAdd32 &&
