@@ -23,7 +23,12 @@ if [[ ! -d "$work/source" ]]; then
 fi
 python3 "$root/graphics/mesa/sync-source.py" "$work/source" \
     "$root/graphics/mesa/common" "$root/graphics/mesa/titles/CUSA08344"
-sed -n '95,100p' "$work/source/src/compiler/nir/meson.build"   # which condition selects nir_stub.c
+grep -rn --include=meson.build --include=meson.options --include=meson_options.txt \
+    -B2 -A8 'with_nir_headers_only\s*=\|nir-headers-only\|nir_headers_only' "$work/source" | head -80
+nir_opts=()
+if grep -q "nir-headers-only" "$work/source/meson.options" "$work/source/meson_options.txt" 2>/dev/null; then
+    nir_opts+=(-Dnir-headers-only=false)
+fi
 setup_args=()
 if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
 # With no driver enabled libnir.a is only nir_stub.c (Mesa 26.2.4). softpipe needs no LLVM and
@@ -32,7 +37,7 @@ if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
     -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers=softpipe -Dopengl=false -Dgles1=disabled \
     -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dspirv-to-dxil=true -Dmicrosoft-clc=disabled -Dshader-cache=disabled -Dvideo-codecs= \
-    -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
+    -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled "${nir_opts[@]}"
 s2d="$work/build/src/microsoft/spirv_to_dxil/spirv2dxil"
 if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
