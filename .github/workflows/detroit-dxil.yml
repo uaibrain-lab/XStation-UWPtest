@@ -26,6 +26,8 @@ jobs:
           persist-credentials: false
       - name: Install toolchain
         run: |
+          # A third-party runner repo with a broken signature must not block the job.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential ninja-build pkg-config python3-venv bison flex glslang-tools zlib1g-dev curl xz-utils
           python3 -m venv "$RUNNER_TEMP/mesa-tools"
