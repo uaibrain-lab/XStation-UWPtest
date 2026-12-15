@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
 #include <numeric>
 
 #include "common/alignment.h"
@@ -216,21 +217,32 @@ StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& 
 }
 
 bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
-    if (!mapped_data.empty() && !is_coherent) {
-        size = Common::AlignUp(size, non_coherent_atom_size);
-        alignment =
-            alignment > 0 ? std::lcm(alignment, non_coherent_atom_size) : non_coherent_atom_size;
-    }
-
-    if (size > this->size_bytes) {
+    if (size > size_bytes) {
         return false;
     }
-
-    if (alignment > 0) {
-        offset = Common::AlignUp(offset, alignment);
+    if (!mapped_data.empty() && !is_coherent) {
+        const u64 atom = non_coherent_atom_size;
+        if (!atom) {
+            return false;
+        }
+        const u64 padding = (atom - size % atom) % atom;
+        if (padding > size_bytes - size) {
+            return false;
+        }
+        size += padding;
+        if (alignment) {
+            const u64 factor = alignment / std::gcd(alignment, atom);
+            if (factor > std::numeric_limits<u64>::max() / atom) {
+                return false;
+            }
+            alignment = factor * atom;
+        } else {
+            alignment = atom;
+        }
     }
-
-    if (offset + size > this->size_bytes) {
+    const u64 padding = alignment ? (alignment - offset % alignment) % alignment : 0;
+    if (offset > size_bytes || padding > size_bytes - offset ||
+        size > size_bytes - offset - padding) {
         // The buffer would overflow, save the amount of used watches and reset the state.
         invalidation_mark = current_watch_cursor;
         current_watch_cursor = 0;
@@ -240,12 +252,12 @@ bool StreamBuffer::PrepareMap(u64 size, u64 alignment, bool allow_wait) {
         std::swap(previous_watches, current_watches);
         wait_cursor = 0;
         wait_bound = 0;
+    } else {
+        offset += padding;
     }
-
     if (!WaitPendingOperations(offset + size, allow_wait)) {
         return false;
     }
-
     mapped_size = size;
     return true;
 }
