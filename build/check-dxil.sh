@@ -23,10 +23,13 @@ if [[ ! -d "$work/source" ]]; then
 fi
 python3 "$root/graphics/mesa/sync-source.py" "$work/source" \
     "$root/graphics/mesa/common" "$root/graphics/mesa/titles/CUSA08344"
+sed -n '95,100p' "$work/source/src/compiler/nir/meson.build"   # which condition selects nir_stub.c
 setup_args=()
 if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
+# With no driver enabled libnir.a is only nir_stub.c (Mesa 26.2.4). softpipe needs no LLVM and
+# makes the build compile the real NIR that spirv2dxil links against.
 "$meson" setup "${setup_args[@]}" "$work/build" "$work/source" --buildtype=debugoptimized \
-    -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers= -Dopengl=false -Dgles1=disabled \
+    -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers=softpipe -Dopengl=false -Dgles1=disabled \
     -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dspirv-to-dxil=true -Dmicrosoft-clc=disabled -Dshader-cache=disabled -Dvideo-codecs= \
     -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
