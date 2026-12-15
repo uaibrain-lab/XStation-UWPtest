@@ -40,7 +40,7 @@ if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
     -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
 s2d="$work/build/src/microsoft/spirv_to_dxil/spirv2dxil"
 # Option letters of this Mesa's spirv2dxil (it has no --help).
-grep -n "{\"[a-z-]*\", *[a-z_]*_argument" "$work/source/src/microsoft/spirv_to_dxil/spirv2dxil.c" || true
+grep -n -A6 "case 'm':\|case 'x':\|parse_shader_model\|parse_validator" "$work/source/src/microsoft/spirv_to_dxil/spirv2dxil.c" || true
 if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
     # they are, then link the same object against every static library the build produced.
