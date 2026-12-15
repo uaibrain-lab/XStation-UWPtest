@@ -251,11 +251,6 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // If the guest is going to use previously created depth as storage, the image needs to be
         // recreated. (TODO: Probably a case with linear rgba8 aliasing is legit)
         recreate |= cache_image.info.props.is_depth;
-        if (new_info.num_samples == 1 &&
-            (new_info.resources.layers > cache_image.info.resources.layers ||
-             new_info.resources.levels > cache_image.info.resources.levels)) {
-            RefreshImage(new_image);
-        }
         break;
     case BindingType::RenderTarget:
         // Render target can have only Rxf format. If the cache contains only Dx[S8] we need to
