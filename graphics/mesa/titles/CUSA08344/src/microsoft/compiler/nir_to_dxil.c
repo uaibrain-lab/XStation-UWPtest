@@ -979,9 +979,8 @@ mark_atomic64_uav(struct ntd_context *ctx, nir_src *src)
    nir_intrinsic_instr *index = nir_src_as_intrinsic(*src);
    if (getenv("XSTATION_DXIL_DEBUG")) { /* TEMP-DEBUG */
       char m[256];
-      snprintf(m, sizeof(m), "atomic64 src: %s instr_type=%d src0=%s res_count=%u\n",
+      snprintf(m, sizeof(m), "atomic64 src: %s src0=%s res_count=%u\n",
                index ? nir_intrinsic_infos[index->intrinsic].name : "(not intrinsic)",
-               (int)src->ssa->parent_instr->type,
                index && nir_intrinsic_infos[index->intrinsic].num_srcs && nir_src_as_intrinsic(index->src[0]) ?
                   nir_intrinsic_infos[nir_src_as_intrinsic(index->src[0])->intrinsic].name : "-",
                (unsigned)util_dynarray_num_elements(&ctx->resources, struct dxil_resource_v1));
