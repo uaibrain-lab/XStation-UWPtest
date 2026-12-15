@@ -61,6 +61,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_lds_atomic_hazards.py
       - name: Detroit LDS halfword concurrency regression
         run: python3 engines/CUSA08344/tests/test_detroit_lds_halfword.py
+      - name: Detroit shared storage element indices
+        run: python3 engines/CUSA08344/tests/test_detroit_shared_storage_index.py
       - name: Detroit ReadLane optimization regression
         run: python3 engines/CUSA08344/tests/test_detroit_readlane.py
       - name: Detroit native ReadLane SPIR-V regression

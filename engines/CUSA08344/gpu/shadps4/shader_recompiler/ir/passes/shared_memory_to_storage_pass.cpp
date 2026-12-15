@@ -7,15 +7,13 @@
 
 namespace Shader::Optimization {
 
-static bool IsSharedAccess(const IR::Inst& inst) {
-    const auto opcode = inst.GetOpcode();
-    switch (opcode) {
+static IR::Type SharedAccessType(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
     case IR::Opcode::LoadSharedU16:
-    case IR::Opcode::LoadSharedU32:
-    case IR::Opcode::LoadSharedU64:
     case IR::Opcode::WriteSharedU16:
+        return IR::Type::U16;
+    case IR::Opcode::LoadSharedU32:
     case IR::Opcode::WriteSharedU32:
-    case IR::Opcode::WriteSharedU64:
     case IR::Opcode::SharedAtomicIAdd32:
     case IR::Opcode::SharedAtomicISub32:
     case IR::Opcode::SharedAtomicSMin32:
@@ -27,6 +25,10 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicAnd32:
     case IR::Opcode::SharedAtomicOr32:
     case IR::Opcode::SharedAtomicXor32:
+    case IR::Opcode::SharedAtomicCmpSwap32:
+        return IR::Type::U32;
+    case IR::Opcode::LoadSharedU64:
+    case IR::Opcode::WriteSharedU64:
     case IR::Opcode::SharedAtomicIAdd64:
     case IR::Opcode::SharedAtomicISub64:
     case IR::Opcode::SharedAtomicSMin64:
@@ -38,11 +40,10 @@ static bool IsSharedAccess(const IR::Inst& inst) {
     case IR::Opcode::SharedAtomicAnd64:
     case IR::Opcode::SharedAtomicOr64:
     case IR::Opcode::SharedAtomicXor64:
-    case IR::Opcode::SharedAtomicCmpSwap32:
     case IR::Opcode::SharedAtomicCmpSwap64:
-        return true;
+        return IR::Type::U64;
     default:
-        return false;
+        return IR::Type::Void;
     }
 }
 
@@ -50,49 +51,7 @@ IR::Type CalculateSharedMemoryTypes(IR::Program& program) {
     IR::Type used_types{IR::Type::Void};
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
-            if (!IsSharedAccess(inst)) {
-                continue;
-            }
-            switch (inst.GetOpcode()) {
-            case IR::Opcode::LoadSharedU16:
-            case IR::Opcode::WriteSharedU16:
-                used_types |= IR::Type::U16;
-                break;
-            case IR::Opcode::LoadSharedU32:
-            case IR::Opcode::WriteSharedU32:
-            case IR::Opcode::SharedAtomicIAdd32:
-            case IR::Opcode::SharedAtomicISub32:
-            case IR::Opcode::SharedAtomicSMin32:
-            case IR::Opcode::SharedAtomicUMin32:
-            case IR::Opcode::SharedAtomicSMax32:
-            case IR::Opcode::SharedAtomicUMax32:
-            case IR::Opcode::SharedAtomicInc32:
-            case IR::Opcode::SharedAtomicDec32:
-            case IR::Opcode::SharedAtomicAnd32:
-            case IR::Opcode::SharedAtomicOr32:
-            case IR::Opcode::SharedAtomicXor32:
-            case IR::Opcode::SharedAtomicCmpSwap32:
-                used_types |= IR::Type::U32;
-                break;
-            case IR::Opcode::LoadSharedU64:
-            case IR::Opcode::WriteSharedU64:
-            case IR::Opcode::SharedAtomicIAdd64:
-            case IR::Opcode::SharedAtomicISub64:
-            case IR::Opcode::SharedAtomicSMin64:
-            case IR::Opcode::SharedAtomicUMin64:
-            case IR::Opcode::SharedAtomicSMax64:
-            case IR::Opcode::SharedAtomicUMax64:
-            case IR::Opcode::SharedAtomicInc64:
-            case IR::Opcode::SharedAtomicDec64:
-            case IR::Opcode::SharedAtomicAnd64:
-            case IR::Opcode::SharedAtomicOr64:
-            case IR::Opcode::SharedAtomicXor64:
-            case IR::Opcode::SharedAtomicCmpSwap64:
-                used_types |= IR::Type::U64;
-                break;
-            default:
-                break;
-            }
+            used_types |= SharedAccessType(inst);
         }
     }
     return used_types;
@@ -127,14 +86,19 @@ void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_
 
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
-            if (!IsSharedAccess(inst)) {
+            if (SharedAccessType(inst) == IR::Type::Void) {
                 continue;
             }
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             const IR::U32 handle = ir.Imm32(binding);
             const IR::U32 offset = ir.IMul(ir.GetAttributeU32(IR::Attribute::WorkgroupIndex),
                                            ir.Imm32(shared_memory_size));
-            const IR::U32 address = ir.IAdd(IR::U32{inst.Arg(0)}, offset);
+            // Shared addresses and the per-workgroup stride are bytes; the
+            // buffer ops below run after resource patching and take element indices.
+            const IR::U32 byte_address = ir.IAdd(IR::U32{inst.Arg(0)}, offset);
+            const IR::Type type = SharedAccessType(inst);
+            const u32 shift = type == IR::Type::U16 ? 1 : type == IR::Type::U32 ? 2 : 3;
+            const IR::U32 address = ir.ShiftRightLogical(byte_address, ir.Imm32(shift));
             switch (inst.GetOpcode()) {
             case IR::Opcode::SharedAtomicIAdd32:
             case IR::Opcode::SharedAtomicIAdd64:
