@@ -717,8 +717,8 @@ static bool SplitPages() {
     return on;
 }
 
-void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
-    if (!size || size - 1 > std::numeric_limits<VAddr>::max() - device_addr) return;
+bool BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
+    if (!size || size - 1 > std::numeric_limits<VAddr>::max() - device_addr) return false;
     const auto flush_request = [this, device_addr, size, is_write] {
         const u32 first_block = device_addr >> block_shift;
         const u32 last_block = (device_addr + size - 1) >> block_shift;
@@ -741,7 +741,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
                 BbStats::downloads_for_write.fetch_add(1, std::memory_order_relaxed);
                 memory_tracker->MarkRegionAsCpuModified(device_addr, size);
                 ProcessSplitPending();
-                return;
+                return true;
             }
         }
 
@@ -765,19 +765,23 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             ReadbackTraceRead(device_addr, is_write);
             readback_trace_read_addr = device_addr;
         }
-        DownloadMemory(arena, window_start, window_end - window_start);
+        if (!DownloadMemory(arena, window_start, window_end - window_start)) {
+            return false;
+        }
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
+        return true;
     };
     if (assume_locks) {
-        flush_request();
-    } else {
-        liverpool->SendCommand<true>(std::move(flush_request));
+        return flush_request();
     }
+    bool success = false;
+    liverpool->SendCommand<true>([&] { success = flush_request(); });
+    return success;
 }
 
-void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
+bool BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
     BbStats::Timer readback_timer{BbStats::t_readback};
     BbStats::readbacks.fetch_add(1, std::memory_order_relaxed);
     if (arena->shared_memory) {
@@ -794,7 +798,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             gpu_modified_ranges.Subtract(address, size);
         });
         if (!any) {
-            return;
+            return true;
         }
         if (!known) {
             scheduler.Finish();
@@ -810,7 +814,7 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
                 break;
             }
         }
-        return;
+        return true;
     }
     boost::container::small_vector<vk::BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
@@ -830,10 +834,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
             total_size_bytes += (new_size + align - 1) & mask;
         };
         gpu_modified_ranges.ForEachInRange(address, size, add_download);
-        gpu_modified_ranges.Subtract(address, size);
     });
     if (total_size_bytes == 0) {
-        return;
+        return true;
     }
     if (ReadbackTraceEnabled()) {
         for (const auto& copy : copies) {
@@ -841,6 +844,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
         }
     }
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
+    if (!download.buffer || !download.mapped || download.size < total_size_bytes) {
+        return false;
+    }
     for (auto& copy : copies) {
         copy.dstOffset += download.offset;
     }
@@ -859,10 +865,20 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     for (const auto& copy : copies) {
         auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
-        memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
-                                copy.size);
+        if (!memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
+                                     copy.size)) {
+            // A batch can partially write guest backing. Leave its GPU ranges and page
+            // flags intact so they can be retried and an idle arena is not evicted.
+            return false;
+        }
+    }
+    // These operations run on the GPU command thread. No other GPU command can
+    // add modified ranges between gathering the copies and committing the batch.
+    for (const auto& copy : copies) {
+        gpu_modified_ranges.Subtract(arena_base + copy.srcOffset, copy.size);
     }
     memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
+    return true;
 }
 
 namespace {
@@ -1575,7 +1591,7 @@ void BufferCache::EvictIdleArenas() {
     const auto app_pressure = BbProcessMemory::GetAppPressure();
     const bool write_back = writeback_mark != 0 && app_pressure.limit && app_pressure.usage >= writeback_mark;
     constexpr u64 WritebackBudget = 64ull << 20;
-    u64 written_back = 0;
+    u64 attempted_writeback = 0, written_back = 0;
     std::vector<const Buffer*> idle;
     u64 idle_gpu = 0, largest = 0;
     for (const auto* arena : dense_live) {
@@ -1586,9 +1602,11 @@ void BufferCache::EvictIdleArenas() {
             } else {
                 idle_gpu += arena->SizeBytes();
                 if (write_back && !arena->shared_memory &&
-                    written_back + arena->SizeBytes() <= WritebackBudget) {
-                    DownloadMemory(arena, arena->cpu_addr, arena->SizeBytes());
-                    written_back += arena->SizeBytes();
+                    attempted_writeback + arena->SizeBytes() <= WritebackBudget) {
+                    attempted_writeback += arena->SizeBytes();
+                    if (DownloadMemory(arena, arena->cpu_addr, arena->SizeBytes())) {
+                        written_back += arena->SizeBytes();
+                    }
                 }
             }
         }

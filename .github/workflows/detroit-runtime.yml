@@ -45,6 +45,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_pager_retry.py
       - name: Detroit graphics allocation retry regression
         run: python3 engines/CUSA08344/tests/test_detroit_gpu_allocation.py
+      - name: Detroit buffer readback retry regression
+        run: python3 engines/CUSA08344/tests/test_detroit_buffer_readback.py
       - name: Detroit cached shader rejection regression
         run: python3 engines/CUSA08344/tests/test_detroit_cached_shader.py
       - name: Detroit Vulkan subgroup stage regression

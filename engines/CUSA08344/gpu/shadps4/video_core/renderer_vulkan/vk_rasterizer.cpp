@@ -4350,8 +4350,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
-    buffer_cache.ReadMemory(addr, size, false, assume_locks);
-    return true;
+    return buffer_cache.ReadMemory(addr, size, false, assume_locks);
 }
 
 void Rasterizer::ProcessDownloadImages() {

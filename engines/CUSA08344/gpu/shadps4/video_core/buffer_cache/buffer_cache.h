@@ -95,7 +95,7 @@ public:
     void ExtendWriteFault(VAddr device_addr);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
-    void ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
+    bool ReadMemory(VAddr device_addr, u64 size, bool is_write = false, bool assume_locks = false);
 
     /// Finds a buffer for the specified region.
     /// track_written = false: the GPU's writes are not marked for readback (a binding whose
@@ -234,7 +234,7 @@ private:
     void NoteSharedWrite(VAddr addr, u64 size, bool assume_locks);
     void ForwardToOverlays(std::span<const std::pair<u64, u64>> dirty);
 
-    void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
+    bool DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
     /// bbport (BB_FAST_READBACK): DownloadMemory's copy on the readback queue when every
     /// writer of the copied bytes has completed; false (nothing done) otherwise.
     bool FastReadback(const Buffer* arena, const Buffer* staging,
