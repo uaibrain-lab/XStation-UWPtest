@@ -1,0 +1,30 @@
+name: Detroit runtime compatibility
+on:
+  push:
+    branches: [main, detroit/runtime-compatibility]
+    paths:
+      - 'engines/CUSA08344/src/runtime_file.c'
+      - 'engines/CUSA08344/src/runtime_savedata.c'
+      - 'engines/CUSA08344/src/runtime.h'
+      - 'engines/CUSA08344/tests/test_detroit_save*.py'
+      - '.github/workflows/detroit-runtime-compat.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: detroit-runtime-compat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  save-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Empty create, truncate and interrupted-save recovery
+        run: python3 engines/CUSA08344/tests/test_detroit_save_open.py
+      - name: Savedata memory transaction
+        run: python3 engines/CUSA08344/tests/test_detroit_savedata.py
+      - name: Save metadata and mounted deletion
+        run: python3 engines/CUSA08344/tests/test_detroit_save_metadata.py

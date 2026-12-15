@@ -294,7 +294,7 @@ static void current_copy(char *path,size_t size,int write) {
     pthread_mutex_unlock(&lock);
 }
 /* Returns the descriptor of the copy, or -(errno). */
-static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp) {
+static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp,int *dirty) {
     int hf=host_flags(flags)&~O_DIRECTORY;
 #ifdef _WIN32
     const int file_mode=_S_IREAD|_S_IWRITE;
@@ -334,6 +334,9 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
         return -e;
     }
     *commit=c; *temp=t;
+    /* O_CREAT on a missing file and O_TRUNC are mutations even when the
+     * guest never writes a byte. Commit only on close, like ordinary writes. */
+    *dirty=!exists || (hf&O_TRUNC)!=0;
     return host;
 }
 static int commit_file(const File *f) {
@@ -372,6 +375,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
     int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     char *commit=NULL, *temp=NULL;
+    int dirty=0;
 #ifdef _WIN32
     /* Windows cannot open a directory as a CRT descriptor: directories are listings only. */
     (void)mode;
@@ -390,7 +394,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
             char current[1024];
             snprintf(current,sizeof(current),"%s",path);
             current_copy(current,sizeof(current),0);
-            host=open_for_commit(path,current,flags,mode,&commit,&temp);
+            host=open_for_commit(path,current,flags,mode,&commit,&temp,&dirty);
             if (host<0) { errno=-host; host=-1; }
         } else {
             if (save_path(guest)) current_copy(path,sizeof(path),0);
@@ -411,7 +415,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         char current[1024];
         snprintf(current,sizeof(current),"%s",path);
         current_copy(current,sizeof(current),0);
-        host=open_for_commit(path,current,flags,mode,&commit,&temp);
+        host=open_for_commit(path,current,flags,mode,&commit,&temp,&dirty);
         if (host<0) { errno=-host; host=-1; }
     } else {
         if (save_path(guest)) current_copy(path,sizeof(path),0);
@@ -436,7 +440,7 @@ static int64_t do_open(const char *guest,int flags,int mode) {
         if (temp) unlink(temp);
         free(commit); free(temp); return -EMFILE;
     }
-    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.writable=(flags&3)!=0};
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.dirty=dirty,.writable=(flags&3)!=0};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -876,4 +880,5 @@ void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
 }
+
 
