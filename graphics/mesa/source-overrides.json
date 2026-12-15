@@ -82,7 +82,7 @@
     },
     {
       "file": "dzn_device.c",
-      "sha256": "f25780565eb349a9118e914ff74647bc155b0ce60c22719d5db0608d8a763fb6"
+      "sha256": "e95a27c47336196719c653370c17915aeef1b51ca7654740418f3b919d39b5e6"
     },
     {
       "file": "dzn_pipeline.c",

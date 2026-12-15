@@ -676,6 +676,12 @@ dzn_physical_device_get_max_array_layers()
 static bool
 dzn_physical_device_supports_buffer_int64_atomics(const struct dzn_physical_device *pdev)
 {
+   /* nir_to_dxil emits min(shader model, validator version): a DXIL validator older than
+    * 1.6 caps modules below SM 6.6 and the i64 overloads would be refused at pipeline time. */
+   struct dzn_instance *instance = container_of(pdev->vk.instance, struct dzn_instance, vk);
+   if (instance->dxil_validator &&
+       dxil_get_validator_version(instance->dxil_validator) < DXIL_VALIDATOR_1_6)
+      return false;
    return pdev->shader_model >= D3D_SHADER_MODEL_6_6 &&
           pdev->options1.Int64ShaderOps &&
           pdev->options11.AtomicInt64OnDescriptorHeapResourceSupported;

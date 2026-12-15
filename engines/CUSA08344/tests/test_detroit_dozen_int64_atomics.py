@@ -38,7 +38,7 @@ assert ntd.index('if (!emit_function(ctx, func, impl))') < heap
 dev = (det / 'vulkan/dzn_device.c').read_text()
 gate = dev[dev.index('dzn_physical_device_supports_buffer_int64_atomics(const'):]
 gate = gate[:gate.index('\n}\n')]
-for need in ('D3D_SHADER_MODEL_6_6', 'Int64ShaderOps', 'AtomicInt64OnDescriptorHeapResourceSupported'):
+for need in ('DXIL_VALIDATOR_1_6', 'D3D_SHADER_MODEL_6_6', 'Int64ShaderOps', 'AtomicInt64OnDescriptorHeapResourceSupported'):
     assert need in gate, need
 assert '.shaderBufferInt64Atomics           = dzn_physical_device_supports_buffer_int64_atomics(pdev),' in dev
 assert '.shaderSharedInt64Atomics           = false,' in dev

@@ -39,6 +39,8 @@ if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
     -Dspirv-to-dxil=true -Dmicrosoft-clc=disabled -Dshader-cache=disabled -Dvideo-codecs= \
     -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
 s2d="$work/build/src/microsoft/spirv_to_dxil/spirv2dxil"
+# Option letters of this Mesa's spirv2dxil (it has no --help).
+grep -n "{\"[a-z-]*\", *[a-z_]*_argument" "$work/source/src/microsoft/spirv_to_dxil/spirv2dxil.c" || true
 if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
     # they are, then link the same object against every static library the build produced.
@@ -58,7 +60,6 @@ if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     c++ -o "$s2d" "$work/build/src/microsoft/spirv_to_dxil/spirv2dxil.p/spirv2dxil.c.o" \
         -Wl,--start-group "${archives[@]}" -Wl,--end-group -lz -lzstd -lm -pthread
 fi
-"$s2d" -h 2>&1 | tee "$work/spirv2dxil-help.txt" || true
 
 export LD_LIBRARY_PATH="$dxc_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 dxc="$dxc_dir/bin/dxc"
@@ -70,7 +71,7 @@ fail=0
 translate() { # name sm expect(ok|reject)
     local name=$1 sm=$2 expect=$3 base="$out/$1-sm$2"
     glslangValidator -V --target-env vulkan1.2 "$shaders/$name.comp" -o "$base.spv" >/dev/null
-    if "$s2d" -s compute -e main -m "$sm" -o "$base.dxil" "$base.spv" >"$base.log" 2>&1 &&
+    if "$s2d" -s compute -e main -m "$sm" -x 1.8 -o "$base.dxil" "$base.spv" >"$base.log" 2>&1 &&
        [[ -s "$base.dxil" ]]; then
         if [[ $expect == reject ]]; then echo "FAIL: $name SM$sm was accepted"; fail=1; return; fi
     else
