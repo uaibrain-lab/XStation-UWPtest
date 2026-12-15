@@ -3,8 +3,21 @@
 #include <cstdint>
 #include <cstddef>
 #include <span>
+#include <limits>
+#include <optional>
 
 namespace Vulkan {
+template <typename IsOccupied>
+inline std::optional<size_t> FindFreeShaderPermutation(size_t start, IsOccupied&& occupied) {
+    // SIZE_MAX cannot be used as a vector index: InsertPermut needs index + 1.
+    for (size_t index = start; index != std::numeric_limits<size_t>::max(); ++index) {
+        if (!occupied(index)) {
+            return index;
+        }
+    }
+    return std::nullopt;
+}
+
 // Cheap framing check before the driver's parser and our optional shader
 // patcher. This is not full SPIR-V semantic validation.
 inline bool HasSpirvFraming(std::span<const uint32_t> code) {

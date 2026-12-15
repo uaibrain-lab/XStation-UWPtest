@@ -29,6 +29,7 @@
 #include "bbport_shader_jobs.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_baked_state.h"
+#include "video_core/renderer_vulkan/vk_cached_shader.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -1567,29 +1568,36 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     // A new permutation takes the first index the cache does not hold yet.
     const auto free_index = [&params](size_t index) {
         auto& storage = Storage::DataBase::Instance();
-        if (!storage.IsOpened()) {
-            return index;
-        }
-        for (size_t tries = 0; tries < 64; ++tries, ++index) {
+        return FindFreeShaderPermutation(index, [&](size_t candidate) {
+            if (!storage.IsOpened()) {
+                return false;
+            }
             std::vector<u8> meta;
             storage.Load(Storage::BlobType::ShaderMeta,
-                         fmt::format("{:#018x}", HashCombine(params.hash, index)), meta);
-            if (meta.empty()) {
-                break;
-            }
-        }
-        return index;
+                         fmt::format("{:#018x}", HashCombine(params.hash, candidate)), meta);
+            return !meta.empty();
+        });
     };
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
     if (it_pgm == program_cache.end()) {
+        if (translating.contains(params.hash) &&
+            QueueTranslation(sel, hw_stage, sw_stage, params, runtime_info, binding, true,
+                             0, std::nullopt)) {
+            return {};
+        }
+        const auto available = free_index(0);
+        if (!available) {
+            LOG_ERROR(Render_Vulkan, "No available shader permutation index for {:#x}", params.hash);
+            return {};
+        }
+        const size_t first_idx = *available;
         if (QueueTranslation(sel, hw_stage, sw_stage, params, runtime_info, binding, true,
-                             translating.contains(params.hash) ? 0 : free_index(0), std::nullopt)) {
+                             first_idx, std::nullopt)) {
             return {};
         }
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
-        const size_t first_idx = free_index(0);
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, first_idx, binding);
         if (!module) {
@@ -1638,7 +1646,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         program->last_used = std::distance(program->modules.begin(), it);
     }
     if (it == program->modules.end()) {
-        perm_idx = free_index(perm_idx);
+        const auto available = free_index(perm_idx);
+        if (!available) {
+            LOG_ERROR(Render_Vulkan, "No available shader permutation index for {:#x}", params.hash);
+            return {};
+        }
+        perm_idx = *available;
         if (QueueTranslation(sel, hw_stage, sw_stage, params, runtime_info, binding, false, perm_idx,
                              translating.contains(params.hash) ? std::nullopt
                                                                : std::optional{spec})) {
