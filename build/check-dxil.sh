@@ -30,8 +30,19 @@ if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
     -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dspirv-to-dxil=true -Dmicrosoft-clc=disabled -Dshader-cache=disabled -Dvideo-codecs= \
     -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
-ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil
 s2d="$work/build/src/microsoft/spirv_to_dxil/spirv2dxil"
+if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
+    # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
+    # they are, then link the same object against every static library the build produced.
+    echo "spirv2dxil link failed; locating NIR core symbols"
+    find "$work/build" -name '*.a' -print0 | xargs -0 nm -A --defined-only 2>/dev/null |
+        grep -E ' T (nir_builder_instr_insert|nir_validate_shader)$' || echo "not in any archive"
+    ninja -C "$work/build" -t targets all | grep -E '\.a:' | cut -d: -f1 | sort -u > "$work/archives.txt"
+    ninja -C "$work/build" $(cat "$work/archives.txt") >/dev/null
+    mapfile -t archives < <(sed "s|^|$work/build/|" "$work/archives.txt")
+    c++ -o "$s2d" "$work/build/src/microsoft/spirv_to_dxil/spirv2dxil.p/spirv2dxil.c.o" \
+        -Wl,--start-group "${archives[@]}" -Wl,--end-group -lz -lzstd -lm -pthread
+fi
 "$s2d" --help 2>&1 | tee "$work/spirv2dxil-help.txt" || true
 
 export LD_LIBRARY_PATH="$dxc_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
