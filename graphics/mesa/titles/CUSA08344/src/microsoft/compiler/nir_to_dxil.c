@@ -565,6 +565,10 @@ struct ntd_context {
    void *ralloc_ctx;
    /* XStation: a 64-bit atomic targets a UAV (raw buffer or typed image). */
    bool uav_int64_atomics;
+   /* XStation: resource index of the last emit_createhandle_call_dynamic, and the
+    * (handle, resource index) pairs of storage-buffer descriptors, for PSV flags. */
+   unsigned last_dynamic_resource;
+   struct util_dynarray uav_handle_resources;
    const struct nir_to_dxil_options *opts;
    struct nir_shader *shader;
 
@@ -968,50 +972,26 @@ atomic_overload_ok(struct ntd_context *ctx, unsigned bit_size)
 
 /* XStation: PSV0 must flag every resource a 64-bit atomic touches (PSVResourceFlag::
  * UsedByAtomic64 = 0x1); the validator recomputes it from the module and rejects a
- * mismatch. Vulkan handles come from load_vulkan_descriptor(vulkan_resource_index(set,
- * binding)); heap (bindless) handles have no declared resource to flag. */
+ * mismatch. Storage-buffer descriptor handles are mapped to their declared resource
+ * when created; heap (bindless) handles have no declared resource to flag. */
 #define XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64 0x1u
+struct xstation_uav_handle_resource {
+   const struct dxil_value *handle;
+   unsigned resource;
+};
+
 static void
-mark_atomic64_uav(struct ntd_context *ctx, nir_src *src)
+mark_atomic64_uav(struct ntd_context *ctx, const struct dxil_value *handle)
 {
    if (ctx->mod.minor_validator < 6)
       return;
-   /* Follow lowering leftovers (mov/vec of the descriptor) back to the resource index. */
-   nir_src cur = *src;
-   nir_intrinsic_instr *index = NULL;
-   for (unsigned depth = 0; depth < 8; ++depth) {
-      nir_alu_instr *alu = nir_src_as_alu_instr(cur);
-      if (alu && (alu->op == nir_op_mov || nir_op_is_vec(alu->op))) {
-         cur = alu->src[0].src;
+   util_dynarray_foreach(&ctx->uav_handle_resources, struct xstation_uav_handle_resource, e) {
+      if (e->handle != handle)
          continue;
-      }
-      nir_intrinsic_instr *intr = nir_src_as_intrinsic(cur);
-      if (intr && intr->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
-         cur = intr->src[0];
-         continue;
-      }
-      if (intr && intr->intrinsic == nir_intrinsic_vulkan_resource_index)
-         index = intr;
-      if (getenv("XSTATION_DXIL_DEBUG")) { /* TEMP-DEBUG */
-         char m[160];
-         nir_alu_instr *a = nir_src_as_alu_instr(cur);
-         snprintf(m, sizeof(m), "atomic64 trace depth=%u intr=%s alu=%s const=%d\n", depth,
-                  intr ? nir_intrinsic_infos[intr->intrinsic].name : "-",
-                  a ? nir_op_infos[a->op].name : "-", (int)nir_src_is_const(cur));
-         ctx->logger->log(ctx->logger->priv, m);
-      }
-      break;
-   }
-   if (!index)
+      struct dxil_resource_v1 *res =
+         util_dynarray_element(&ctx->resources, struct dxil_resource_v1, e->resource);
+      res->resource_flags |= XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64;
       return;
-   const unsigned set = nir_intrinsic_desc_set(index);
-   const unsigned binding = nir_intrinsic_binding(index);
-   util_dynarray_foreach(&ctx->resources, struct dxil_resource_v1, res) {
-      if ((res->v0.resource_type == DXIL_RES_UAV_RAW ||
-           res->v0.resource_type == DXIL_RES_UAV_STRUCTURED) &&
-          res->v0.space == set && res->v0.lower_bound <= binding &&
-          binding <= res->v0.upper_bound)
-         res->resource_flags |= XSTATION_PSV_RESOURCE_FLAG_USED_BY_ATOMIC64;
    }
 }
 
@@ -1348,6 +1328,7 @@ emit_createhandle_call_dynamic(struct ntd_context *ctx,
       if (resource->space == space &&
           resource->lower_bound <= binding &&
           resource->upper_bound >= binding) {
+         ctx->last_dynamic_resource = i;
          return emit_createhandle_call(ctx, resource_class, resource->lower_bound,
                                        resource->upper_bound, space,
                                        i - offset,
@@ -4478,7 +4459,7 @@ emit_ssbo_atomic(struct ntd_context *ctx, nir_intrinsic_instr *intr)
    };
 
    if (nir_src_bit_size(intr->src[2]) == 64)
-      mark_atomic64_uav(ctx, &intr->src[0]);
+      mark_atomic64_uav(ctx, handle);
    const struct dxil_value *retval =
       emit_atomic_binop(ctx, handle, dxil_op, coord, value, nir_src_bit_size(intr->src[2]));
 
@@ -4512,7 +4493,7 @@ emit_ssbo_atomic_comp_swap(struct ntd_context *ctx, nir_intrinsic_instr *intr)
    };
 
    if (nir_src_bit_size(intr->src[3]) == 64)
-      mark_atomic64_uav(ctx, &intr->src[0]);
+      mark_atomic64_uav(ctx, handle);
    const struct dxil_value *retval =
       emit_atomic_cmpxchg(ctx, handle, coord, cmpval, newval, nir_src_bit_size(intr->src[3]));
 
@@ -4591,6 +4572,10 @@ emit_load_vulkan_descriptor(struct ntd_context *ctx, nir_intrinsic_instr *intr)
          return false;
 
       handle = emit_createhandle_call_dynamic(ctx, resource_class, space, binding, index_value, false);
+      if (handle && resource_class == DXIL_RESOURCE_CLASS_UAV) {
+         struct xstation_uav_handle_resource entry = { handle, ctx->last_dynamic_resource };
+         util_dynarray_append(&ctx->uav_handle_resources, entry);
+      }
    } else {
       const struct dxil_value *heap_index_value = get_src(ctx, &intr->src[0], 0, nir_type_uint32);
       if (!heap_index_value)
@@ -6706,6 +6691,7 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
    util_dynarray_init(&ctx->cbv_metadata_nodes, ctx->ralloc_ctx);
    util_dynarray_init(&ctx->sampler_metadata_nodes, ctx->ralloc_ctx);
    util_dynarray_init(&ctx->resources, ctx->ralloc_ctx);
+   util_dynarray_init(&ctx->uav_handle_resources, ctx->ralloc_ctx);
    dxil_module_init(&ctx->mod, ctx->ralloc_ctx);
    ctx->mod.shader_kind = get_dxil_shader_kind(s);
    ctx->mod.major_version = 6;

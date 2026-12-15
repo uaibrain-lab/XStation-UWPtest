@@ -90,7 +90,7 @@
     },
     {
       "file": "nir_to_dxil.c",
-      "sha256": "5def09f9c6655072b0344aa388965e82fcce4d82e4cac8d0363b9a8724751547"
+      "sha256": "67ff26b7cbfe2894aa0c9c749ac7c37e1ac33950441c3561d3b14fc7daa403f6"
     }
   ]
 }
