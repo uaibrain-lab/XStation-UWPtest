@@ -23,21 +23,21 @@ if [[ ! -d "$work/source" ]]; then
 fi
 python3 "$root/graphics/mesa/sync-source.py" "$work/source" \
     "$root/graphics/mesa/common" "$root/graphics/mesa/titles/CUSA08344"
-grep -rn --include=meson.build --include=meson.options --include=meson_options.txt \
-    -B2 -A8 'with_nir_headers_only\s*=\|nir-headers-only\|nir_headers_only' "$work/source" | head -80
-nir_opts=()
-if grep -q "nir-headers-only" "$work/source/meson.options" "$work/source/meson_options.txt" 2>/dev/null; then
-    nir_opts+=(-Dnir-headers-only=false)
+# Test harness only: with no GL/Vulkan API enabled Mesa 26.2.4 builds libnir.a from nir_stub.c
+# (src/compiler/nir/meson.build: with_nir_headers_only = not with_gfx_compute or ...). spirv2dxil
+# needs the real NIR, so this work copy forces it. Driver builds (build-mesa.sh) are untouched.
+nir_meson="$work/source/src/compiler/nir/meson.build"
+if ! grep -q '^with_nir_headers_only = false and ($' "$nir_meson"; then
+    sed -i 's/^with_nir_headers_only = not with_gfx_compute or ($/with_nir_headers_only = false and (/' "$nir_meson"
 fi
+grep -q '^with_nir_headers_only = false and ($' "$nir_meson"
 setup_args=()
 if [[ -f "$work/build/build.ninja" ]]; then setup_args+=(--reconfigure); fi
-# With no driver enabled libnir.a is only nir_stub.c (Mesa 26.2.4). softpipe needs no LLVM and
-# makes the build compile the real NIR that spirv2dxil links against.
 "$meson" setup "${setup_args[@]}" "$work/build" "$work/source" --buildtype=debugoptimized \
-    -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers=softpipe -Dopengl=false -Dgles1=disabled \
+    -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers= -Dopengl=false -Dgles1=disabled \
     -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dspirv-to-dxil=true -Dmicrosoft-clc=disabled -Dshader-cache=disabled -Dvideo-codecs= \
-    -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled "${nir_opts[@]}"
+    -Dbuild-tests=false -Dtools= -Dspirv-tools=disabled -Dxmlconfig=disabled
 s2d="$work/build/src/microsoft/spirv_to_dxil/spirv2dxil"
 if ! ninja -C "$work/build" src/microsoft/spirv_to_dxil/spirv2dxil; then
     # Mesa 26.2.4 on Linux: the generated link line misses the NIR core objects. Report where
