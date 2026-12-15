@@ -977,6 +977,21 @@ mark_atomic64_uav(struct ntd_context *ctx, nir_src *src)
    if (ctx->mod.minor_validator < 6)
       return;
    nir_intrinsic_instr *index = nir_src_as_intrinsic(*src);
+   if (getenv("XSTATION_DXIL_DEBUG")) { /* TEMP-DEBUG */
+      char m[256];
+      snprintf(m, sizeof(m), "atomic64 src: %s instr_type=%d src0=%s res_count=%u\n",
+               index ? nir_intrinsic_infos[index->intrinsic].name : "(not intrinsic)",
+               (int)src->ssa->parent_instr->type,
+               index && nir_intrinsic_infos[index->intrinsic].num_srcs && nir_src_as_intrinsic(index->src[0]) ?
+                  nir_intrinsic_infos[nir_src_as_intrinsic(index->src[0])->intrinsic].name : "-",
+               (unsigned)util_dynarray_num_elements(&ctx->resources, struct dxil_resource_v1));
+      ctx->logger->log(ctx->logger->priv, m);
+      util_dynarray_foreach(&ctx->resources, struct dxil_resource_v1, r) {
+         snprintf(m, sizeof(m), "  res type=%d space=%u lb=%u ub=%u\n", (int)r->v0.resource_type,
+                  r->v0.space, r->v0.lower_bound, r->v0.upper_bound);
+         ctx->logger->log(ctx->logger->priv, m);
+      }
+   }
    if (index && index->intrinsic == nir_intrinsic_load_vulkan_descriptor)
       index = nir_src_as_intrinsic(index->src[0]);
    if (!index || index->intrinsic != nir_intrinsic_vulkan_resource_index)
