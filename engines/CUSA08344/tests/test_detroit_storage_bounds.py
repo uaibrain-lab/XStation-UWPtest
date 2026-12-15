@@ -149,3 +149,67 @@ with tempfile.TemporaryDirectory() as tmp:
                     src, '-o', exe], check=True)
     subprocess.run([exe], check=True, cwd=tmp)
 print('PASS: stream reservation overflow, alignment, wrap and retry (9 scenarios)')
+
+
+# Exercise the real snapshot helper without a Vulkan device. A GPU-written grid
+# must be downloaded before copying and failure must not dispatch stale data.
+indirect = source[source.index('static bool ReadIndirectGrid('):
+                  source.index('void Rasterizer::DispatchIndirect(')]
+record = source[source.index('void Rasterizer::DispatchIndirectRecord('):
+                source.index('u64 Rasterizer::Flush()')]
+assert record.index('ReadIndirectGrid(') < record.index('BindResources(pipeline, &grid)')
+assert record.index('cmdbuf.dispatch(dims[0], dims[1], dims[2])') < record.index('cmdbuf.dispatchIndirect')
+assert 'PrepareSharedStorage(shared_grid ? *shared_grid : CsRegs(),' in source
+indirect_code = r"""
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+using u32=uint32_t;
+using VAddr=uint64_t;
+using u8=uint8_t;
+struct Memory {
+    bool valid=true;
+    int copies=0;
+    std::array<u32,3> data{1,2,3};
+    bool IsValidMapping(VAddr, size_t){return valid;}
+    void CopySparseMemory(VAddr, u8* out, size_t n){
+        ++copies;std::memcpy(out,data.data(),n);
+    }
+};
+struct Cache {
+    Memory& memory;
+    bool dirty=false,success=true;
+    int reads=0;
+    bool IsRegionGpuModified(VAddr,size_t){return dirty;}
+    bool ReadMemory(VAddr,size_t,bool write,bool inline_read){
+        assert(!write&&inline_read);++reads;
+        if(success)memory.data={4,5,6};
+        return success;
+    }
+};
+""" + indirect + r"""
+int main(){
+    Memory m; Cache c{m};std::array<u32,3> grid{};
+    assert(!ReadIndirectGrid(0,11,grid,m,c));
+    assert(!ReadIndirectGrid(std::numeric_limits<VAddr>::max()-4,12,grid,m,c));
+    m.valid=false;assert(!ReadIndirectGrid(0,12,grid,m,c));m.valid=true;
+    assert(m.copies==0&&c.reads==0);
+    assert(ReadIndirectGrid(0,12,grid,m,c));
+    assert((grid==std::array<u32,3>{1,2,3})&&c.reads==0);
+    c.dirty=true;c.success=false;
+    assert(!ReadIndirectGrid(0,12,grid,m,c)&&m.copies==1&&c.reads==1);
+    c.success=true;assert(ReadIndirectGrid(0,12,grid,m,c));
+    assert((grid==std::array<u32,3>{4,5,6})&&m.copies==2&&c.reads==2);
+    m.data={9,9,9};assert((grid==std::array<u32,3>{4,5,6}));
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src=Path(tmp)/'indirect_grid.cpp'
+    src.write_text(indirect_code)
+    exe=src.with_suffix('')
+    subprocess.run([os.getenv('CXX','c++'),'-std=c++20','-fsanitize=undefined',
+                    src,'-o',exe],check=True)
+    subprocess.run([exe],check=True,cwd=tmp)
+print('PASS: indirect LDS grid validation, GPU readback failure/retry and stable snapshot')

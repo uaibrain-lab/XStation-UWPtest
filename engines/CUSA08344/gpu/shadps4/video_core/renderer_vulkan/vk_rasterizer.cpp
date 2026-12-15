@@ -2173,6 +2173,29 @@ bool Rasterizer::TryDispatchBatch(std::span<const AmdGpu::ComputeProgram> jobs) 
     return true;
 }
 
+static bool HasSpilledLds(const ComputePipeline* pipeline) {
+    const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
+    return std::ranges::any_of(cs.buffers, [](const auto& desc) {
+        return desc.buffer_type == Shader::BufferType::SharedMemory;
+    });
+}
+
+// Snapshot the indirect arguments before reserving LDS. The same snapshot must
+// be dispatched; an indirect GPU reread could exceed the reservation.
+static bool ReadIndirectGrid(VAddr address, u32 size, std::array<u32, 3>& grid,
+                             auto& memory, auto& cache) {
+    if (size < sizeof(grid) || address > std::numeric_limits<VAddr>::max() - sizeof(grid) ||
+        !memory.IsValidMapping(address, sizeof(grid))) {
+        return false;
+    }
+    if (cache.IsRegionGpuModified(address, sizeof(grid)) &&
+        !cache.ReadMemory(address, sizeof(grid), false, true)) {
+        return false;
+    }
+    memory.CopySparseMemory(address, reinterpret_cast<u8*>(grid.data()), sizeof(grid));
+    return true;
+}
+
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     RENDERER_TRACE;
     // bbport: handed to the recording thread like direct dispatches.
@@ -2182,6 +2205,21 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
     if (!pipeline || SkipComputeHash(pipeline)) {
+        return;
+    }
+    if (address > std::numeric_limits<VAddr>::max() - offset) {
+        LOG_ERROR(Render_Vulkan, "Indirect dispatch address overflow");
+        return;
+    }
+    if (pipelined && HasSpilledLds(pipeline)) {
+        // Readback must run on the GPU command thread, with prior Stage B
+        // work drained. Do not queue a synchronous readback from Stage B.
+        DrainDrawPipe();
+        pipeline = pipeline_cache.GetComputePipeline();
+        if (!pipeline || SkipComputeHash(pipeline)) {
+            return;
+        }
+        DispatchIndirectRecord(pipeline, address + offset, size);
         return;
     }
     if (pipelined) {
@@ -2195,6 +2233,44 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr address,
                                         u32 size) {
     scheduler.PopPendingOperations();
+    if (HasSpilledLds(pipeline)) {
+        std::array<u32, 3> dims{};
+        if (!ReadIndirectGrid(address, size, dims, *memory, buffer_cache)) {
+            LOG_ERROR(Render_Vulkan, "Cannot read indirect LDS grid at {:#x}", address);
+            return;
+        }
+        const auto limits = instance.GetPhysicalDevice().getProperties().limits.maxComputeWorkGroupCount;
+        for (size_t i = 0; i < dims.size(); ++i) {
+            if (!dims[i]) {
+                return; // An empty dispatch has no work and needs no reservation.
+            }
+            if (dims[i] > limits[i]) {
+                LOG_ERROR(Render_Vulkan, "Indirect LDS grid exceeds device limit: axis {} count {}", i, dims[i]);
+                return;
+            }
+        }
+        auto grid = CsRegs();
+        grid.dim_x = dims[0];
+        grid.dim_y = dims[1];
+        grid.dim_z = dims[2];
+        if (!BindResources(pipeline, &grid)) {
+            return;
+        }
+        if (needs_barrier) {
+            runtime.FlushBarriers();
+        }
+        scheduler.EndRendering();
+        pipeline->BindResources(set_writes, push_data);
+        const vk::Pipeline handle = pipeline->Handle();
+        scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+            cmdbuf.dispatch(dims[0], dims[1], dims[2]);
+        });
+        DebugState.IncDispatch();
+        ResetBindings(true);
+        scheduler.KickRecording();
+        return;
+    }
     const u32 offset = 0;
     if (SubmitRingOn()) {
         SubmitRingAdd(3, scheduler.CurrentTick(), pipeline->GetStage(Shader::SwStage::Compute).pgm_hash,
@@ -2433,7 +2509,8 @@ static bool PrepareSharedStorage(const auto& cs, auto& stream, u64 max_range, u6
     return true;
 }
 
-bool Rasterizer::BindResources(const Pipeline* pipeline) {
+bool Rasterizer::BindResources(const Pipeline* pipeline,
+                               const AmdGpu::ComputeProgram* shared_grid) {
     if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
         IsComputeImageClear(pipeline)) {
         return false;
@@ -2445,7 +2522,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         const auto& cs = pipeline->GetStage(Shader::SwStage::Compute);
         if (std::ranges::any_of(cs.buffers, [](const auto& desc) {
                 return desc.buffer_type == Shader::BufferType::SharedMemory;
-            }) && !PrepareSharedStorage(CsRegs(), buffer_cache.GetStreamBuffer(),
+            }) && !PrepareSharedStorage(shared_grid ? *shared_grid : CsRegs(),
+                                        buffer_cache.GetStreamBuffer(),
                                         instance.MaxStorageBufferRange(),
                                         instance.StorageMinAlignment(), shared_storage)) {
             LOG_ERROR(Render_Vulkan, "Cannot bind LDS storage for compute shader {:#x}", cs.pgm_hash);

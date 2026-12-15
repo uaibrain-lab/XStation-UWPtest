@@ -269,7 +269,8 @@ private:
     void BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool& barrier,
                       bool on_helper = false);
-    bool BindResources(const Pipeline* pipeline);
+    bool BindResources(const Pipeline* pipeline,
+                       const AmdGpu::ComputeProgram* shared_grid = nullptr);
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
