@@ -84,6 +84,8 @@ jobs:
         run: CXX=g++-14 bash engines/CUSA08344/tests/test_detroit_buffer_atomic.sh
       - name: Detroit upstream opcode backports
         run: CXX=g++-14 bash engines/CUSA08344/tests/test_detroit_upstream_opcodes.sh
+      - name: Detroit LDS float min/max via integer atomics
+        run: CXX=g++-14 bash engines/CUSA08344/tests/test_detroit_lds_float_minmax.sh
       - name: Detroit SPIR-V validation and software Vulkan dispatches
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
