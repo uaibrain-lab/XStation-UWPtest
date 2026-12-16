@@ -1,0 +1,45 @@
+# Detroit no Xbox Series S: instalação e coleta de evidências
+
+Pacote gerado pelo workflow **Detroit UWP package** (`.github/workflows/detroit-package.yml`) a partir de um commit da branch `detroit/package-*`. O artefato `detroit-uwp-package` contém:
+
+- `AppPackages/XStation_0.1.<run>.0_x64_Test/XStation_0.1.<run>.0_x64.msix`: host + runtime CUSA08344 + Dozen do mesmo commit;
+- `AppPackages/.../Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx`: dependência obrigatória;
+- `XStation-Detroit-test.cer`: certificado de teste (novo a cada execução; assunto `CN=PS4Dx12Prototype`);
+- `package-sha256.txt`: hashes do pacote, do runtime e do driver, commit e versão;
+- `package-contents.txt`: lista de arquivos do `.msix` e resultado da assinatura.
+
+O pacote não contém dados do jogo.
+
+## Instalação (Developer Mode)
+
+1. No Dev Home, anote o endereço do Device Portal (`https://<ip-do-xbox>:11443`) e abra-o no PC.
+2. **Home → Add**: envie o `.msix`; marque a opção de pacotes opcionais/dependências e adicione `Microsoft.VCLibs.x64.14.00.appx`. Se o portal pedir certificado, envie o `.cer`.
+3. A versão sobe a cada execução do CI (`0.1.<run>.0`), então uma instalação nova atualiza a anterior. Se o portal recusar por troca de certificado, desinstale a versão anterior (os arquivos em `LocalState` são apagados junto: copie-os antes).
+4. No Dev Home, selecione **Detroit: Become Human → View details** e mude o tipo de **App** para **Game**. Como App, o processo recebe bem menos memória e GPU.
+5. O jogo preparado fica em `LocalState\Games\CUSA08344` (a tela inicial avisa se não encontrar). Device Portal → **File explorer → LocalAppData → XStation.Detroit_… → LocalState**.
+
+## O que registrar em cada sessão
+
+Antes de começar, anote o hash do commit e a versão (`package-sha256.txt`).
+
+Depois de cada sessão, copie de `LocalState`:
+
+| Arquivo | O que contém |
+|---|---|
+| `uwp-host.log` | Eventos do host, inclusive `gpu_skipped_work ...` sempre que a contagem muda |
+| `tlou-stderr.log` | Log do runtime e do Dozen: linha `dzn: caps SM=... HeapAtomic64=...`, `Skipped GPU work ...`, `Guest translation rejected ...` |
+| `tlou-stdout.log` | Saída padrão do runtime |
+| `app-memory.csv` | Memória (uso/limite/commit) e FPS de apresentação/únicos ao longo do tempo |
+| `stats.txt`, `xbox-renderer-profile.csv` | Estatísticas de quadro e perfil do renderizador |
+| `last-exit-reason.txt` | Motivo da última saída (por exemplo, guarda de memória) |
+| `native-runtime-crash194.log`, `native-crash194.log`, `runtime-load-exceptions194.log` | Só existem após falhas |
+
+E, para cada capítulo testado, anote: capítulo/cena, o que apareceu errado (com foto ou vídeo do momento), FPS aproximado do HUD, se áudio, cinemáticas, QTEs, vibração e save/load funcionaram, e o horário (para cruzar com os logs).
+
+## Primeiras perguntas a responder
+
+1. A linha `dzn: caps` do `tlou-stderr.log`: o Series S informa SM 6.6 e `HeapAtomic64=1`? Isso decide se os atomics de 64 bits ficam ativos.
+2. O HUD mostra `GPU work skipped` em The Hostage? Se sim, quais hashes aparecem em `Skipped GPU work` / `Guest translation rejected`?
+3. O jogo chega ao menu, ao primeiro capítulo e ao primeiro save sem `native-*crash*.log`?
+
+Aprovação no CI é evidência de compilação e empacotamento, não de funcionamento no console.
