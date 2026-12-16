@@ -40,6 +40,10 @@ jobs:
         run: CXX=g++-14 bash tests/titles/test_recoverable_translation.sh CUSA07408
       - name: Production translator rejects unsupported opcodes (TLOU)
         run: CXX=g++-14 bash tests/titles/test_recoverable_translation.sh CUSA00552
+      - name: Upstream opcode backports (GoW)
+        run: CXX=g++-14 bash tests/titles/test_upstream_opcodes.sh CUSA07408
+      - name: Upstream opcode backports (TLOU)
+        run: CXX=g++-14 bash tests/titles/test_upstream_opcodes.sh CUSA00552
   runtime:
     runs-on: windows-2022
     strategy:

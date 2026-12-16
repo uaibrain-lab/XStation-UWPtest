@@ -22,7 +22,7 @@ namespace Serialization {
 // bbport: above every version a release has used (1.9.2: 11, 8, 6), never back to an old one: the
 // GPU rollback to 1.8.2's code took them back to 7, 7, 5, and a cache another build wrote into
 // the same folder then passed as this build's.
-static constexpr u32 ShaderBinaryVersion = 16u; // 13: SRT windows over workgroup ids, 15: per-shader DMA, 16: value-indexed windows (God of War, 2026-11-04; 14 was an Xbox test build)
+static constexpr u32 ShaderBinaryVersion = 17u; // bbport 17: upstream opcode backports (S_BFM_B64, S_GETREG_B32, S_SLEEP, BUFFER_WBINVL1, IMAGE_SAMPLE_D_CL, IMAGE_GATHER4_C_L); // 13: SRT windows over workgroup ids, 15: per-shader DMA, 16: value-indexed windows (God of War, 2026-11-04; 14 was an Xbox test build)
 static constexpr u32 ShaderMetaVersion = 11u; // 10: permutation indices never reused (bbport)
                                                // 11: Info::loads saved (bbport)
 static constexpr u32 PipelineKeyVersion = 10u; // 8: + geometry, 9: baked state, 10: baked off by default (bbport, Dozen)
