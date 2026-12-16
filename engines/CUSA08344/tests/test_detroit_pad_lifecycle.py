@@ -24,6 +24,7 @@ static SDL_Gamepad pad;
 static bool keyboard_event_watch(void *unused, void *event){(void)unused;(void)event;return true;}
 static bool SDL_AddEventWatch(bool (*cb)(void *,void *),void *data){assert(cb && !data);return true;}
 static void detroit_motion_reset(void){++resets;}
+static void detroit_motion_reset_orientation(void){++resets;}
 static void detroit_rumble_set(uint8_t small,uint8_t large){++rumble_calls;rumble_small=small;rumble_large=large;}
 static SDL_Gamepad *current_gamepad(void){++info_calls;return &pad;}
 static int bbgpu_uwp_active(void){return 1;}

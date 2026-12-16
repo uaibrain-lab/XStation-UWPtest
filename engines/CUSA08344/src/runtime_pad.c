@@ -641,6 +641,14 @@ static void detroit_motion_reset(void) {
     memset(&detroit_motion,0,sizeof(detroit_motion));
     detroit_motion.q[3]=1.f;
 }
+/* Guest IMU reset/enable is independent of the touchpad gesture lifetime.
+ * Clearing View history here would lose a real tap or turn a used gesture
+ * into a new tap on release. Reset the pose, not the gesture. */
+static void detroit_motion_reset_orientation(void) {
+    detroit_motion.pitch=detroit_motion.roll=0.f;
+    memset(detroit_motion.q,0,sizeof(detroit_motion.q));
+    detroit_motion.q[3]=1.f;
+}
 static float detroit_axis(uint8_t v) {
     float x=v>=128?(v-128)/127.f:((int)v-128)/128.f;
     float a=fabsf(x);
@@ -654,11 +662,17 @@ static void detroit_uwp_motion(PadData *d) {
     DetroitMotion *s=&detroit_motion;
     const uint64_t now=d->timestamp;
     if(!d->connected){detroit_motion_reset();return;}
-    if(s->last_us && (now<s->last_us || now-s->last_us>250000))detroit_motion_reset();
+    const int view=(d->buttons&BTN_TOUCHPAD)!=0;
+    if(s->last_us && (now<s->last_us || now-s->last_us>250000)){
+        const int held=s->view && view;
+        detroit_motion_reset();
+        /* No new press was observed across the discontinuity. Cancel the
+         * old tap candidate and do not invent a fresh one on release. */
+        if(held){s->view=1;s->used=1;s->view_since=now;}
+    }
     float dt=s->last_us&&now>s->last_us?(float)(now-s->last_us)*0.000001f:0.004f;
     if(dt>0.05f)dt=0.05f;
     s->last_us=now;
-    const int view=(d->buttons&BTN_TOUCHPAD)!=0;
     const int swipe=view&&(d->buttons&BTN_R1);
     const int linear=view&&!swipe&&(d->buttons&BTN_L1);
     const float x=detroit_axis(d->right_x),y=detroit_axis(d->right_y);
@@ -1186,13 +1200,13 @@ static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag
 static ABI int32_t pad_reset_orientation(int32_t handle) {
     pthread_mutex_lock(&lock);
     int32_t r=pad_ok_handle_locked(handle);
-    if(!r){detroit_motion_reset();latest_report_valid=0;}
+    if(!r){detroit_motion_reset_orientation();latest_report_valid=0;}
     pthread_mutex_unlock(&lock);return r;
 }
 static ABI int32_t pad_motion_state(int32_t handle,uint8_t flag) {
     pthread_mutex_lock(&lock);
     int32_t r=pad_ok_handle_locked(handle);
-    if(!r){detroit_motion_enabled=flag!=0;detroit_motion_reset();latest_report_valid=0;}
+    if(!r){detroit_motion_enabled=flag!=0;detroit_motion_reset_orientation();latest_report_valid=0;}
     pthread_mutex_unlock(&lock);return r;
 }
 static ABI int32_t pad_set_lightbar(int32_t handle,const uint8_t *color) {
