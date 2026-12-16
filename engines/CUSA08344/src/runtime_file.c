@@ -52,7 +52,7 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
  * (from bbport 0.5, deadinside28#64). */
 /* A lease refers to a mount generation, not a table index (removal compacts
  * the table). Save descriptors own one until close completes its disk commit. */
-typedef struct { int used, host, dirty, writable; Listing *dir; size_t position; char path[512]; char *commit, *temp; uint64_t lease; } File;
+typedef struct { int used, host, dirty, writable, io_error; unsigned active_io; Listing *dir; size_t position; char path[512]; char *commit, *temp; uint64_t lease; } File;
 typedef struct { char guest[64]; char host[512]; int read_only; uint64_t id; size_t refs; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
@@ -327,11 +327,17 @@ static int copy_contents(int from,int to) {
 }
 /* A save file open for writing is its copy to the operations by path too (the game stats the
  * file it is writing, which may not exist yet: it renames the old one to its backup first). */
-static void current_copy(char *path,size_t size,int write) {
+static File *current_copy(char *path,size_t size,int write) {
+    File *transaction=NULL;
     pthread_mutex_lock(&lock);
     for (int i=3;i<MAX_FILES;++i)
-        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) { snprintf(path,size,"%s",files[i].temp); files[i].dirty|=write; break; }
+        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) {
+            snprintf(path,size,"%s",files[i].temp);
+            if (write) { files[i].dirty=1; ++files[i].active_io; transaction=&files[i]; }
+            break;
+        }
     pthread_mutex_unlock(&lock);
+    return transaction;
 }
 /* Close can report delayed I/O errors even after writes or fsync succeeded.
  * Do not retry close: on some hosts the descriptor has already been freed. */
@@ -393,7 +399,10 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
     return host;
 }
 static int commit_file(const File *f) {
-    int e=(f->dirty && fsync(f->host)) ? (errno ? errno : EIO) : 0;
+    /* A later successful flush cannot repair a previous failed mutation.
+     * Abort publication even when the descriptor was otherwise dirty. */
+    int e=f->io_error;
+    if (!e && f->dirty && fsync(f->host)) e=errno ? errno : EIO;
     int closed=close_error(f->host);
     if (!e) e=closed;
     /* Even a successful fsync does not authorize publication after a close
@@ -528,6 +537,9 @@ static int64_t do_close(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+    /* Do not detach/reuse a transaction while a mutation or flush can
+     * still report an error. The caller may retry close after it finishes. */
+    if (f->active_io) { pthread_mutex_unlock(&lock); return -EBUSY; }
     File closed=*f;
     *f=(File){0};
     pthread_mutex_unlock(&lock);
@@ -551,13 +563,43 @@ static int host_fd(int fd) {
     File *f=get(fd);
     return f ? f->host : -1;
 }
-static int host_fd_written(int fd) {
+/* Only transactional descriptors need this pin and sticky storage error.
+ * Validation and retryable errors (including EINTR/EAGAIN) do not poison a
+ * transaction. Positive short writes remain the guest's responsibility. */
+static int begin_file_io(int fd,int writing,File **transaction) {
+    *transaction=NULL;
     if (fd>=0 && fd<3) return fd;
+    pthread_mutex_lock(&lock);
     File *f=get(fd);
-    if (!f || !f->writable) return -1;
-    if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
-    f->dirty=1;
-    return f->host;
+    int h=-1;
+    if (f && (!writing || f->writable) && f->host>=0) {
+        h=f->host;
+        if (writing) {
+            if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
+            f->dirty=1;
+        }
+        if (f->temp) { ++f->active_io; *transaction=f; }
+    }
+    pthread_mutex_unlock(&lock);
+    return h;
+}
+/* Called under lock; keep the first hard storage failure until close. */
+static void remember_storage_error(File *f,int error) {
+    if (!f->temp || f->io_error) return;
+    switch (error) {
+        case EIO: case ENOSPC: case EFBIG: case EROFS: case ENODEV:
+#ifdef EDQUOT
+        case EDQUOT:
+#endif
+            f->io_error=error; break;
+    }
+}
+static void finish_file_io(File *transaction,int error) {
+    if (!transaction) return;
+    pthread_mutex_lock(&lock);
+    remember_storage_error(transaction,error);
+    --transaction->active_io;
+    pthread_mutex_unlock(&lock);
 }
 #ifdef _WIN32
 /* The CRT reads and writes at most INT_MAX bytes per call. */
@@ -652,24 +694,30 @@ static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
     return n;
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
-    int h=host_fd_written(fd);
+    File *transaction;
+    int h=begin_file_io(fd,1,&transaction);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=host_write(h,buffer,size);
+    int e=n<0 ? (errno ? errno : EIO) : transaction && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    if (n<0) return -errno;
+    finish_file_io(transaction,e);
+    if (e) return -e;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd_written(fd);
+    File *transaction;
+    int h=begin_file_io(fd,1,&transaction);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=pwrite(h,buffer,size,offset);
+    int e=n<0 ? (errno ? errno : EIO) : transaction && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    return n<0 ? -errno : n;
+    finish_file_io(transaction,e);
+    return e ? -e : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
     File *f=get(fd);
@@ -774,31 +822,42 @@ static int64_t do_rename(const char *from,const char *to) {
     return r;
 }
 static int64_t do_ftruncate(int fd,int64_t length) {
-    int h=host_fd_written(fd);
+    File *transaction;
+    int h=begin_file_io(fd,1,&transaction);
     if (h<0) return -EBADF;
 #ifdef _WIN32
-    return _chsize_s(h,length) ? -errno : 0;
+    int e=_chsize_s(h,length);
 #else
-    return ftruncate(h,length) ? -errno : 0;
+    int e=ftruncate(h,length) ? (errno ? errno : EIO) : 0;
 #endif
+    finish_file_io(transaction,e);
+    return -e;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
     char path[1024]; uint64_t lease;
     int e=translate_mode(guest,path,sizeof(path),1,&lease);
     if (e) return -e;
-    if (save_path(guest)) current_copy(path,sizeof(path),1);
+    File *transaction=save_path(guest) ? current_copy(path,sizeof(path),1) : NULL;
 #ifdef _WIN32
     int h=open(path,O_RDWR|O_BINARY);
-    int r=h<0 ? -errno : _chsize_s(h,length) ? -errno : 0;
-    if (h>=0) close(h);
+    int r=h<0 ? -(errno ? errno : EIO) : -_chsize_s(h,length);
+    if (h>=0) { int e=close_error(h); if (!r) r=-e; }
 #else
-    int r=truncate(path,length) ? -errno : 0;
+    int r=truncate(path,length) ? -(errno ? errno : EIO) : 0;
 #endif
+    finish_file_io(transaction,-r);
     release_mount(lease);
     return r;
 }
-static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
+static int64_t do_fsync(int fd) {
+    File *transaction;
+    int h=begin_file_io(fd,0,&transaction);
+    if (h<0) return -EBADF;
+    int e=fsync(h) ? (errno ? errno : EIO) : 0;
+    finish_file_io(transaction,e);
+    return -e;
+}
 static int flush_guest_files(void) {
     int first_error=0;
     pthread_mutex_lock(&lock);
@@ -808,6 +867,7 @@ static int flush_guest_files(void) {
         if (fsync(file->host)) {
             int error=errno ? errno : EIO;
             if (!first_error) first_error=error;
+            remember_storage_error(file,error);
             fprintf(stderr,"Runtime: sync failed for %s: %s\n",file->path,strerror(error));
         }
     }

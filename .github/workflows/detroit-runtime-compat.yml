@@ -42,5 +42,7 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_save_unmount.py
       - name: SaveData delayed close errors and staging copy progress
         run: python3 engines/CUSA08344/tests/test_detroit_save_close_errors.py
+      - name: SaveData pre-close storage failures and in-flight mutations
+        run: python3 engines/CUSA08344/tests/test_detroit_save_write_errors.py
       - name: Import relocation provenance report
         run: python3 engines/CUSA08344/tests/test_detroit_import_report.py
