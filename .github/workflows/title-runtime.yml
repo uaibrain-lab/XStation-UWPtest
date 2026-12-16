@@ -16,12 +16,30 @@ on:
       - 'engines/CUSA00552/**'
       - 'build/build-runtimes.ps1'
       - '.github/workflows/title-runtime.yml'
+      - 'tests/titles/**'
 permissions:
   contents: read
 concurrency:
   group: title-runtime-${{ github.ref }}-${{ inputs.title || 'push' }}
   cancel-in-progress: true
 jobs:
+  translator-tests:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install GCC 14 and libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-14 libfmt-dev libboost-dev
+      - name: Translation rejection wiring (GoW, TLOU)
+        run: python3 tests/titles/test_recoverable_translation_wiring.py
+      - name: Production translator rejects unsupported opcodes (GoW)
+        run: CXX=g++-14 bash tests/titles/test_recoverable_translation.sh CUSA07408
+      - name: Production translator rejects unsupported opcodes (TLOU)
+        run: CXX=g++-14 bash tests/titles/test_recoverable_translation.sh CUSA00552
   runtime:
     runs-on: windows-2022
     strategy:
@@ -76,10 +94,10 @@ jobs:
             throw "CLANG64 root not found: $env:MSYS_ROOT"
           }
           & .\build\build-runtimes.ps1 -MsysRoot $env:MSYS_ROOT -Titles $env:TITLE -Jobs 3 2>&1 | Tee-Object out/title-build.log
-          if (-not (Test-Path out/engines/$env:TITLE/tlou-uwp-runtime.dll)) {
+          if (-not (Test-Path "out/engines/$env:TITLE/tlou-uwp-runtime.dll")) {
             throw 'Expected runtime DLL was not produced'
           }
-          $dll = 'out/engines/$env:TITLE/tlou-uwp-runtime.dll'
+          $dll = "out/engines/$env:TITLE/tlou-uwp-runtime.dll"
           Get-FileHash $dll -Algorithm SHA256 | Format-List | Out-File out/title-sha256.txt
           & "$env:MSYS_ROOT/clang64/bin/llvm-readobj.exe" --file-headers --coff-imports --coff-exports $dll | Out-File out/title-pe.txt
           if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
@@ -99,6 +117,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.title }}-runtime-x64
-          path: x/out/engines/$env:TITLE/tlou-uwp-runtime.dll
+          path: x/out/engines/${{ matrix.title }}/tlou-uwp-runtime.dll
           if-no-files-found: error
           retention-days: 7

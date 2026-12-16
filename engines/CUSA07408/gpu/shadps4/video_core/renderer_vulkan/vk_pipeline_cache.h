@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <unordered_set>
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
@@ -260,6 +261,9 @@ private:
     std::vector<std::unique_ptr<TranslateJob>> translate_jobs;
     std::unordered_map<u64, u32> translating; ///< program hash -> jobs in flight (one at a time)
     std::unordered_map<u64, u32> translate_sync; ///< programs whose background translation faulted
+    /// bbport: programs whose guest code the translator rejects (unsupported instruction). Their
+    /// draws/dispatches are skipped without translating them again at every draw.
+    std::unordered_set<u64> rejected_programs;
     std::atomic<u32> translate_done{};
     u32 translate_seen{};
     u64 translated_async{}, translate_failed{};

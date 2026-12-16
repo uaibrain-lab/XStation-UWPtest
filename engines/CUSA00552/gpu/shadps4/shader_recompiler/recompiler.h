@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <stdexcept>
+
 #include "common/object_pool.h"
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/program.h"
@@ -11,6 +13,19 @@ namespace Shader {
 
 struct Profile;
 struct RuntimeInfo;
+
+// bbport (2026-12-15, from Detroit 15a9b07): an explicitly unsupported guest instruction is not
+// an internal invariant failure. It rejects this shader (draws/dispatches using it are skipped)
+// instead of asserting, which shut the emulator down. Derived from std::runtime_error so the
+// existing catch (const std::exception&) handlers of the translation workers take it too.
+struct TranslationRejected : std::runtime_error {
+    TranslationRejected() : std::runtime_error("guest shader translation rejected") {}
+};
+inline void RejectFailedTranslation(bool failed) {
+    if (failed) {
+        throw TranslationRejected{};
+    }
+}
 
 struct Pools {
     static constexpr u32 InstPoolSize = 8192;

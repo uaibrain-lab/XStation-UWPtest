@@ -449,12 +449,16 @@ void PipelineCache::RunTranslation(TranslateJob& job) {
         job.program = std::make_unique<Program>(job.hw_stage, job.sw_stage, params);
         job.module = TranslateModule(job.program->info, job.runtime_info, params.code, job.perm_idx,
                                      binding, job_pools, job.spv);
-        job.spec.emplace(job.program->info, job.runtime_info, profile, job.start);
+        if (job.module) {
+            job.spec.emplace(job.program->info, job.runtime_info, profile, job.start);
+        }
     } else {
         auto info = Shader::Info(job.hw_stage, job.sw_stage, params);
         job.module = TranslateModule(info, job.runtime_info, params.code, job.perm_idx, binding,
                                      job_pools, job.spv);
     }
+    // bbport: a rejected translation goes to the GPU thread, which records the rejection.
+    job.failed = !job.module;
     runtime_fault_recover = outer;
 }
 
@@ -1365,8 +1369,16 @@ vk::ShaderModule PipelineCache::TranslateModule(Shader::Info& info, Shader::Runt
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
-    const auto ir_program = Shader::TranslateProgram(code, job_pools, info, runtime_info, profile);
-    spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    try {
+        const auto ir_program = Shader::TranslateProgram(code, job_pools, info, runtime_info, profile);
+        spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    } catch (const Shader::TranslationRejected&) {
+        // bbport: no module and no cache entry; the pools are reset by the next translation.
+        spv.clear();
+        LOG_ERROR(Render_Vulkan, "Guest translation rejected {} shader {:#x} permutation {}",
+                  info.hw_stage, info.pgm_hash, perm_idx);
+        return {};
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -1387,6 +1399,9 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
     CompileTimer timer{ShaderTranslation};
     std::vector<u32> spv;
     const auto module = TranslateModule(info, runtime_info, code, perm_idx, binding, pools, spv);
+    if (!module) {
+        return {}; // bbport: rejected shader, nothing to collect or cache
+    }
     if (EmulatorSettings.IsShaderCollect()) {
         auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
         const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
@@ -1466,6 +1481,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
     if (it_pgm == program_cache.end()) {
+        if (rejected_programs.contains(params.hash)) {
+            return {};
+        }
         if (QueueTranslation(sel, hw_stage, sw_stage, params, runtime_info, binding, true,
                              translating.contains(params.hash) ? 0 : free_index(0), std::nullopt)) {
             return {};
@@ -1475,6 +1493,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         const size_t first_idx = free_index(0);
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, first_idx, binding);
+        if (!module) {
+            rejected_programs.insert(params.hash);
+            return {}; // bbport: rejected shader; no program is cached, the draw is skipped
+        }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, first_idx);
 
@@ -1527,6 +1549,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_hash = HashCombine(params.hash, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (!module) {
+            return {}; // bbport: rejected permutation; not registered, the draw is skipped
+        }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};

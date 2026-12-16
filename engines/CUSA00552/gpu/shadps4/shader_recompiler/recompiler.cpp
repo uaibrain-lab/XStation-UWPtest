@@ -44,10 +44,11 @@ void EmitControlFlowGraph(IR::Program& program, Pools& pools, Gcn::CFG& cfg,
         block.ir_block = ir_block;
         translator.Translate(ir_block, block.begin, block.cond,
                              std::span{program.ins_list}.subspan(start, size));
+        RejectFailedTranslation(program.info.translation_failed);
         program.blocks.push_back(ir_block);
     }
     translator.EmitPrologue(program.blocks.front());
-    ASSERT_MSG(!program.info.translation_failed, "Shader translation has failed");
+    RejectFailedTranslation(program.info.translation_failed);
     for (auto& block : cfg) {
         auto* ir_block = block.ir_block;
         if (block.branch_true) {
