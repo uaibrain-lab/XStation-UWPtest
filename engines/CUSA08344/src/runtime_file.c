@@ -318,6 +318,9 @@ static int copy_contents(int from,int to) {
             int w=(int)write(to,buffer+done,(unsigned)(n-done));
             if (w<0 && errno==EINTR) continue;
             if (w<0) return -1;
+            /* A positive request that makes no progress cannot complete the
+             * staging copy. Abort instead of spinning with a partial save. */
+            if (!w) { errno=EIO; return -1; }
             done+=w;
         }
     }
@@ -329,6 +332,11 @@ static void current_copy(char *path,size_t size,int write) {
     for (int i=3;i<MAX_FILES;++i)
         if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) { snprintf(path,size,"%s",files[i].temp); files[i].dirty|=write; break; }
     pthread_mutex_unlock(&lock);
+}
+/* Close can report delayed I/O errors even after writes or fsync succeeded.
+ * Do not retry close: on some hosts the descriptor has already been freed. */
+static int close_error(int fd) {
+    return close(fd) ? (errno ? errno : EIO) : 0;
 }
 /* Returns the descriptor of the copy, or -(errno). */
 static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp,int *dirty) {
@@ -361,9 +369,17 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
         int in=open(source,O_RDONLY|O_CLOEXEC);
 #endif
         if (in<0 || copy_contents(in,out)) e=errno ? errno : EIO;
-        if (in>=0) close(in);
+        if (in>=0) {
+            int closed=close_error(in);
+            if (!e) e=closed;
+        }
     }
-    if (out>=0) close(out);
+    if (out>=0) {
+        int closed=close_error(out);
+        if (!e) e=closed;
+    }
+    /* Never hand a guest a descriptor for a staging copy whose preparation
+     * failed. The original checkpoint has not been touched. */
     int host=e ? -1 : open(t,hf&~(O_CREAT|O_EXCL|O_TRUNC));
     if (host<0) {
         if (!e) e=errno;
@@ -377,9 +393,12 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
     return host;
 }
 static int commit_file(const File *f) {
-    if (!f->dirty) { close(f->host); unlink(f->temp); return 0; } /* opened for writing, not written */
-    int e=fsync(f->host) ? errno : 0;
-    close(f->host);
+    int e=(f->dirty && fsync(f->host)) ? (errno ? errno : EIO) : 0;
+    int closed=close_error(f->host);
+    if (!e) e=closed;
+    /* Even a successful fsync does not authorize publication after a close
+     * error. Preserve the first error and discard the uncommitted copy. */
+    if (!f->dirty && !e) { unlink(f->temp); return 0; }
 #ifdef _WIN32
     /* POSIX rename replaces the old file in one step; MoveFileEx does with REPLACE_EXISTING. */
     if (!e && !MoveFileExA(f->temp,f->commit,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
