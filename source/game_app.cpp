@@ -642,7 +642,7 @@ struct App : ApplicationT<App> {
         if(!selected||!output.apply)return;
         try {
             GamepadVibration v{};
-            v.LeftMotor=output.large/255.0;v.RightMotor=output.small/255.0;
+            v.LeftMotor=output.large_motor/255.0;v.RightMotor=output.small_motor/255.0;
             selected.Vibration(v);
         } catch(...) {rumbleGate.update(command,false,false);}
     }

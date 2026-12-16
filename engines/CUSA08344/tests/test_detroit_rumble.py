@@ -20,20 +20,21 @@ cpp=r'''
 #include <cassert>
 int main(){
     DetroitRumbleGate g;
-    auto r=g.update(0,false,true);assert(r.apply&&!r.small&&!r.large);
-    r=g.update(0x1c80a,true,false);assert(r.apply&&r.small==10&&r.large==200);
+    auto r=g.update(0,false,true);assert(r.apply&&!r.small_motor&&!r.large_motor);
+    r=g.update(0x1c80a,true,false);assert(r.apply&&r.small_motor==10&&r.large_motor==200);
     assert(!g.update(0x1c80a,true,false).apply);
-    r=g.update(0x2c80a,false,false);assert(r.apply&&!r.small&&!r.large);
+    r=g.update(0x2c80a,false,false);assert(r.apply&&!r.small_motor&&!r.large_motor);
     assert(!g.update(0x2c80a,true,false).apply);
-    r=g.update(0x3ff01,true,true);assert(r.apply&&!r.small&&!r.large);
+    r=g.update(0x3ff01,true,true);assert(r.apply&&!r.small_motor&&!r.large_motor);
     assert(!g.update(0x3ff01,true,false).apply);
-    r=g.update(0x4ff01,true,false);assert(r.apply&&r.small==1&&r.large==255);
-    r=g.update(0x50000,true,false);assert(r.apply&&!r.small&&!r.large);
+    r=g.update(0x4ff01,true,false);assert(r.apply&&r.small_motor==1&&r.large_motor==255);
+    r=g.update(0x50000,true,false);assert(r.apply&&!r.small_motor&&!r.large_motor);
 }
 '''
+# -Dsmall=char: the Windows SDK's rpcndr.h defines small as a macro; the host must compile with it.
 with tempfile.TemporaryDirectory() as tmp:
     p=Path(tmp)
-    for name,code,compiler,flags in [('pub.c',c,os.environ.get('CC','cc'),['-std=c11']),('gate.cpp',cpp,os.environ.get('CXX','c++'),['-std=c++17','-I',str(root/'source')])]:
+    for name,code,compiler,flags in [('pub.c',c,os.environ.get('CC','cc'),['-std=c11']),('gate.cpp',cpp,os.environ.get('CXX','c++'),['-std=c++17','-Dsmall=char','-I',str(root/'source')])]:
         file=p/name;file.write_text(code);exe=p/'test'
         subprocess.run([compiler,*flags,str(file),'-o',str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
