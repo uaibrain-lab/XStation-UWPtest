@@ -36,5 +36,7 @@ jobs:
       - name: SaveData termination and session lifecycle
         run: python3 engines/CUSA08344/tests/test_detroit_save_lifecycle.py
 
+      - name: SaveData read-only filesystem and icon
+        run: python3 engines/CUSA08344/tests/test_detroit_save_readonly.py
       - name: Import relocation provenance report
         run: python3 engines/CUSA08344/tests/test_detroit_import_report.py

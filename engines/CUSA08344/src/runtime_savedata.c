@@ -72,7 +72,7 @@ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
  * under lock before changing any mount or memory state. */
 static _Atomic int initialized;
 static char title_id[16]="UNKNOWN";
-static struct { int used; char host[700], meta[700]; } slots[SLOTS];
+static struct { int used, read_only; char host[700], meta[700]; } slots[SLOTS];
 static char memory_path[720];
 static uint64_t memory_size;
 static int32_t memory_user=-1;
@@ -257,11 +257,13 @@ static int32_t mount(int32_t user, const char *title, const DirName *dir, uint32
     }
     char point[32];
     snprintf(point,sizeof(point),"/savedata%d",slot);
-    if (runtime_file_mount(point,host)) {
+    const int read_only=(mode & MODE_RDONLY)!=0;
+    if (runtime_file_mount_mode(point,host,read_only)) {
         memset(result,0,sizeof(*result));
         pthread_mutex_unlock(&lock);return ERR_INTERNAL;
     }
     slots[slot].used=1;
+    slots[slot].read_only=read_only;
     snprintf(slots[slot].host,sizeof(slots[slot].host),"%s",host);
     snprintf(slots[slot].meta,sizeof(slots[slot].meta),"%s",meta);
     memset(result,0,sizeof(*result));
@@ -366,7 +368,8 @@ static ABI int32_t save_icon(const MountPoint *point, const Icon *icon) {
     pthread_mutex_lock(&lock);
     if (!initialized) { pthread_mutex_unlock(&lock); return ERR_NOT_INITIALIZED; }
     int slot=slot_of(point);
-    int32_t r=slot>=0?write_icon_locked(slots[slot].meta,icon):ERR_NOT_MOUNTED;
+    int32_t r=slot<0 ? ERR_NOT_MOUNTED :
+              slots[slot].read_only ? ERR_BAD_MOUNTED : write_icon_locked(slots[slot].meta,icon);
     pthread_mutex_unlock(&lock);
     return r;
 }

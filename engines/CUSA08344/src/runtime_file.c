@@ -51,7 +51,7 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file
  * (from bbport 0.5, deadinside28#64). */
 typedef struct { int used, host, dirty, writable; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
-typedef struct { char guest[64]; char host[512]; } Mount;
+typedef struct { char guest[64]; char host[512]; int read_only; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
@@ -84,19 +84,27 @@ static void remove_stale_temps(const char *dir,int depth) {
     closedir(d);
 }
 
-int runtime_file_mount(const char *guest,const char *host) {
+int runtime_file_mount_mode(const char *guest,const char *host,int read_only) {
+    if (strlen(guest)>=64 || strlen(host)>=512) return -1;
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
+        mounts[i].read_only=!!read_only;
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
+    if (mount_count==MAX_MOUNTS) { pthread_mutex_unlock(&lock); return -1; }
     snprintf(mounts[mount_count].guest,64,"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
+    mounts[mount_count].read_only=!!read_only;
     ++mount_count;
-    if (save_path(guest)) remove_stale_temps(host,0);
+    /* A read-only inspection must not clean up files on disk. The next
+     * writable mount can recover abandoned temporary files as usual. */
+    if (save_path(guest) && !read_only) remove_stale_temps(host,0);
     pthread_mutex_unlock(&lock);
     return 0;
+}
+int runtime_file_mount(const char *guest,const char *host) {
+    return runtime_file_mount_mode(guest,host,0);
 }
 void runtime_file_unmount(const char *guest) {
     pthread_mutex_lock(&lock);
@@ -121,8 +129,9 @@ void runtime_file_configure(const char *app0,const char *user) {
         runtime_file_mount(guest,path);
     }
 }
-/* Resolve a guest path to a host path; returns 0 or a host errno. */
-static int translate(const char *guest,char *out,size_t size) {
+/* Resolve a guest path and check its selected mount's write policy under
+ * the same lock. Returns 0 or a host errno. */
+static int translate_mode(const char *guest,char *out,size_t size,int writing) {
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
@@ -137,6 +146,7 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     int result=0;
     if (!m) result=ENOENT;
+    else if (writing && m->read_only) result=EROFS;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
     pthread_mutex_unlock(&lock);
     if (!result && strstr(out,"/dvdroot_ps4/")) {
@@ -180,6 +190,9 @@ static int translate(const char *guest,char *out,size_t size) {
     }
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
+}
+static int translate(const char *guest,char *out,size_t size) {
+    return translate_mode(guest,out,size,0);
 }
 static int host_flags(int flags) {
     int r;
@@ -370,9 +383,10 @@ static int commit_file(const File *f) {
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
 static int64_t do_open(const char *guest,int flags,int mode) {
     runtime_quit_on_open(guest);
-    if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
+    const int writing=(flags & (3|0x8|0x200|0x400|0x800))!=0;
+    if (game_path(guest) && writing) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_mode(guest,path,sizeof(path),writing);
     if (e) return -e;
     char *commit=NULL, *temp=NULL;
     int dirty=0;
@@ -488,7 +502,7 @@ static int host_fd(int fd) {
 static int host_fd_written(int fd) {
     if (fd>=0 && fd<3) return fd;
     File *f=get(fd);
-    if (!f) return -1;
+    if (!f || !f->writable) return -1;
     if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
     f->dirty=1;
     return f->host;
@@ -677,7 +691,7 @@ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
 static int64_t path_op(const char *guest,int op,int mode) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_mode(guest,path,sizeof(path),1);
     if (e) return -e;
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
     return r ? -errno : 0;
@@ -685,8 +699,8 @@ static int64_t path_op(const char *guest,int op,int mode) {
 static int64_t do_rename(const char *from,const char *to) {
     if (game_path(from) || game_path(to)) return -EROFS;
     char a[1024],b[1024];
-    int e=translate(from,a,sizeof(a));
-    if (!e) e=translate(to,b,sizeof(b));
+    int e=translate_mode(from,a,sizeof(a),1);
+    if (!e) e=translate_mode(to,b,sizeof(b),1);
     if (e) return -e;
 #ifdef _WIN32
     /* POSIX rename replaces an existing target; the CRT's fails. */
@@ -707,7 +721,7 @@ static int64_t do_ftruncate(int fd,int64_t length) {
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_mode(guest,path,sizeof(path),1);
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),1);
 #ifdef _WIN32
@@ -749,7 +763,7 @@ static ABI void sce_sync(void) {
 }
 static int64_t do_access(const char *guest,int mode) {
     char path[1024];
-    int e=translate(guest,path,sizeof(path));
+    int e=translate_mode(guest,path,sizeof(path),(mode&2)!=0);
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
 #ifdef _WIN32
@@ -840,7 +854,13 @@ static ABI int32_t sce_check_reachability(const char *p) {
 /* Detroit (2026-11-08): sceKernelGetdents(fd, buf, nbytes) = getdirentries without the base;
  * sceKernelChmod: modes are not kept here, so it succeeds when the path exists. */
 static ABI int64_t sce_getdents_nobase(int fd,char *b,uint64_t n) { return sce(timed_getdents(fd,b,n,NULL)); }
-static ABI int32_t sce_chmod(const char *p,int m) { (void)m; GuestStat s; return (int32_t)sce(do_stat(p,&s)); }
+static ABI int32_t sce_chmod(const char *p,int m) {
+    (void)m;
+    char path[1024];
+    int e=translate_mode(p,path,sizeof(path),1);
+    if (e) return (int32_t)sce(-e);
+    GuestStat s; return (int32_t)sce(do_stat(p,&s));
+}
 
 static const RuntimeExport exports[]={
     {"sceKernelOpen",sce_open}, {"open",posix_open}, {"_open",posix_open},
