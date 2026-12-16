@@ -48,8 +48,8 @@ int main(void) {
     p->period_ns=100; p->drained_at=ticks; p->objects=&o; p->mix=mix; p->stream=&sink;
     const float bed[]={0.25f,0.5f,0.75f,1.f};
     const int16_t pcm[]={16384,-16384};
-    assert(a3d_enqueue(p,&p->bed,2,1,bed,2)==0);
-    assert(a3d_enqueue(p,&o.pcm,1,0,pcm,2)==0);
+    assert(a3d_enqueue(p,&p->bed,0,2,1,bed,2)==0);
+    assert(a3d_enqueue(p,&o.pcm,0,1,0,pcm,2)==0);
     assert(a3d_port_advance(0)==A3D_OUT_OF_RESOURCES);
     assert(p->bed.count==1 && o.pcm.count==1 && o.id==1 && p->queued==0);
     sink.fail=0;
@@ -67,7 +67,7 @@ int main(void) {
     assert(a3d_port_advance(0)==0 && p->queued==2);
     ticks+=2*p->period_ns;
     p->stream=NULL;
-    assert(a3d_enqueue(p,&p->bed,2,1,bed,2)==0);
+    assert(a3d_enqueue(p,&p->bed,0,2,1,bed,2)==0);
     assert(a3d_port_advance(0)==0 && p->bed.count==0 && p->queued==1);
     assert(a3d_port_advance(99)==A3D_INVALID_PORT);
     puts("PASS: failed submit preserves PCM/retired object; retry, downmix, backpressure, pacing, headless");
