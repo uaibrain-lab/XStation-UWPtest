@@ -34,7 +34,7 @@ typedef struct { char data[16]; } MountPoint;
 typedef struct { int32_t user;const TitleId *title;const DirName *dir; } Delete;
 static int initialized=1;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-static struct { int used;char host[700],meta[700]; } slots[SLOTS];
+static struct { int used,read_only;char host[700],meta[700]; } slots[SLOTS];
 static int pins,fail_flush,fail_rename,fail_remove;
 static int save_flush(FILE *f){return fail_flush?-1:fflush(f);}
 static void runtime_memory_pager_pin(const void *p,uint64_t n,int delta){(void)p;(void)n;pins+=delta;}

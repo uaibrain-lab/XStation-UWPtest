@@ -1,0 +1,63 @@
+name: Detroit runtime compatibility
+on:
+  push:
+    branches: [main, detroit/runtime-compatibility]
+    paths:
+      - 'engines/CUSA08344/src/runtime_file.c'
+      - 'engines/CUSA08344/src/runtime_savedata.c'
+      - 'engines/CUSA08344/src/runtime.h'
+      - 'engines/CUSA08344/src/probe.c'
+      - 'engines/CUSA08344/src/runtime_import_report.h'
+      - 'engines/CUSA08344/src/runtime_detroit.c'
+      - 'engines/CUSA08344/src/runtime_services.c'
+      - 'engines/CUSA08344/src/runtime_pad.c'
+      - 'engines/CUSA08344/src/runtime_text_input.h'
+      - 'engines/CUSA08344/tests/test_detroit_import_report.py'
+      - 'engines/CUSA08344/tests/test_detroit_audio3d_lifecycle.py'
+      - 'engines/CUSA08344/tests/test_detroit_pad_lifecycle.py'
+      - 'engines/CUSA08344/tests/test_detroit_pad_motion.py'
+      - 'engines/CUSA08344/tests/test_detroit_save*.py'
+      - '.github/workflows/detroit-runtime-compat.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: detroit-runtime-compat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  save-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Empty create, truncate and interrupted-save recovery
+        run: python3 engines/CUSA08344/tests/test_detroit_save_open.py
+      - name: Savedata memory transaction
+        run: python3 engines/CUSA08344/tests/test_detroit_savedata.py
+      - name: Save metadata and mounted deletion
+        run: python3 engines/CUSA08344/tests/test_detroit_save_metadata.py
+      - name: SaveData termination and session lifecycle
+        run: python3 engines/CUSA08344/tests/test_detroit_save_lifecycle.py
+
+      - name: SaveData read-only filesystem and icon
+        run: python3 engines/CUSA08344/tests/test_detroit_save_readonly.py
+      - name: SaveData unmount and in-flight file operations
+        run: python3 engines/CUSA08344/tests/test_detroit_save_unmount.py
+      - name: SaveData delayed close errors and staging copy progress
+        run: python3 engines/CUSA08344/tests/test_detroit_save_close_errors.py
+      - name: SaveData pre-close storage failures and in-flight mutations
+        run: python3 engines/CUSA08344/tests/test_detroit_save_write_errors.py
+      - name: SaveDataDialog rejected-open result isolation
+        run: python3 engines/CUSA08344/tests/test_detroit_save_dialog.py
+      - name: Audio3d wait lifetime and PCM queue regression
+        run: python3 engines/CUSA08344/tests/test_detroit_audio3d_lifecycle.py
+      - name: Import relocation provenance report
+        run: python3 engines/CUSA08344/tests/test_detroit_import_report.py
+      - name: Pad handle lifecycle and close races
+        run: python3 engines/CUSA08344/tests/test_detroit_pad_lifecycle.py
+      - name: Pad virtual motion and touch gesture continuity
+        run: python3 engines/CUSA08344/tests/test_detroit_pad_motion.py
+      - name: SaveData descriptor and host I/O lifetime
+        run: python3 engines/CUSA08344/tests/test_detroit_save_fd_lifetime.py

@@ -641,6 +641,14 @@ static void detroit_motion_reset(void) {
     memset(&detroit_motion,0,sizeof(detroit_motion));
     detroit_motion.q[3]=1.f;
 }
+/* Guest IMU reset/enable is independent of the touchpad gesture lifetime.
+ * Clearing View history here would lose a real tap or turn a used gesture
+ * into a new tap on release. Reset the pose, not the gesture. */
+static void detroit_motion_reset_orientation(void) {
+    detroit_motion.pitch=detroit_motion.roll=0.f;
+    memset(detroit_motion.q,0,sizeof(detroit_motion.q));
+    detroit_motion.q[3]=1.f;
+}
 static float detroit_axis(uint8_t v) {
     float x=v>=128?(v-128)/127.f:((int)v-128)/128.f;
     float a=fabsf(x);
@@ -654,11 +662,17 @@ static void detroit_uwp_motion(PadData *d) {
     DetroitMotion *s=&detroit_motion;
     const uint64_t now=d->timestamp;
     if(!d->connected){detroit_motion_reset();return;}
-    if(s->last_us && (now<s->last_us || now-s->last_us>250000))detroit_motion_reset();
+    const int view=(d->buttons&BTN_TOUCHPAD)!=0;
+    if(s->last_us && (now<s->last_us || now-s->last_us>250000)){
+        const int held=s->view && view;
+        detroit_motion_reset();
+        /* No new press was observed across the discontinuity. Cancel the
+         * old tap candidate and do not invent a fresh one on release. */
+        if(held){s->view=1;s->used=1;s->view_since=now;}
+    }
     float dt=s->last_us&&now>s->last_us?(float)(now-s->last_us)*0.000001f:0.004f;
     if(dt>0.05f)dt=0.05f;
     s->last_us=now;
-    const int view=(d->buttons&BTN_TOUCHPAD)!=0;
     const int swipe=view&&(d->buttons&BTN_R1);
     const int linear=view&&!swipe&&(d->buttons&BTN_L1);
     const float x=detroit_axis(d->right_x),y=detroit_axis(d->right_y);
@@ -1088,11 +1102,11 @@ __declspec(dllexport) uint32_t __cdecl detroit_uwp_rumble_state(void) {
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
 static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const void *param) {
     (void)param;
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (user!=1) return ERR_INVALID_ARG;
-    if (type!=0 && type!=2) return ERR_INVALID_ARG; /* standard / special port */
-    if (index) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
+    if (!initialized) { pthread_mutex_unlock(&lock); return ERR_NOT_INITIALIZED; }
+    if (user!=1 || (type!=0 && type!=2) || index) {
+        pthread_mutex_unlock(&lock); return ERR_INVALID_ARG; /* standard / special port */
+    }
     int already=opened; opened=1;
     if (!already) { detroit_motion_reset(); detroit_motion_enabled=1; hold_after_capture=0; latest_report_valid=0; }
     if (!keyboard_watch_installed)
@@ -1104,21 +1118,26 @@ static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const voi
 }
 /* Spider-Man port (2026-11-04): the handle of the open pad of user 1. */
 static ABI int32_t pad_get_handle(int32_t user, int32_t type, int32_t index) {
-    if (!initialized) return ERR_NOT_INITIALIZED;
-    if (user!=1 || (type!=0 && type!=2) || index) return ERR_INVALID_ARG;
-    return opened ? PAD_HANDLE : ERR_INVALID_HANDLE;
+    pthread_mutex_lock(&lock);
+    int32_t result=!initialized ? ERR_NOT_INITIALIZED :
+        (user!=1 || (type!=0 && type!=2) || index) ? ERR_INVALID_ARG :
+        opened ? PAD_HANDLE : ERR_INVALID_HANDLE;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+/* The handle check and its side effects must share the same critical section:
+ * close may otherwise invalidate the pad between validation and sampling/output. */
+static int32_t pad_ok_handle_locked(int32_t handle) {
+    return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE;
 }
 static ABI int32_t pad_close(int32_t handle) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     pthread_mutex_lock(&lock);
+    if (pad_ok_handle_locked(handle)) { pthread_mutex_unlock(&lock); return ERR_INVALID_HANDLE; }
     opened=0; detroit_motion_reset(); hold_after_capture=0; latest_report_valid=0;
     detroit_rumble_set(0,0);
     pthread_mutex_unlock(&lock); return 0;
 }
-static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (!data) return ERR_INVALID_ARG;
-    pthread_mutex_lock(&lock);
+static void pad_sample_locked(PadData *data) {
     sample_report(data,now_us()); ++reads;
     static int trace=-1;
     static uint32_t previous_buttons;
@@ -1130,33 +1149,39 @@ static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
             (unsigned)data->connected,(unsigned long long)data->timestamp);
         previous_buttons=data->buttons; last_trace=data->timestamp;
     }
-    pthread_mutex_unlock(&lock);
-    return 0;
 }
 /* Buffered read: the port samples once per call, so one entry is returned. */
 static ABI int32_t pad_read(int32_t handle, PadData *data, int32_t count) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (!data || count<1 || count>64) return ERR_INVALID_ARG;
-    pad_read_state(handle,data);
-    return 1;
+    pthread_mutex_lock(&lock);
+    int32_t result=pad_ok_handle_locked(handle);
+    if (!result) {
+        if (!data || count<1 || count>64) result=ERR_INVALID_ARG;
+        else { pad_sample_locked(data); result=1; }
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
+    int32_t result=pad_read(handle,data,1);
+    return result==1 ? 0 : result;
 }
 static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (!info) return ERR_INVALID_ARG;
+    pthread_mutex_lock(&lock);
+    if (pad_ok_handle_locked(handle)) { pthread_mutex_unlock(&lock); return ERR_INVALID_HANDLE; }
+    if (!info) { pthread_mutex_unlock(&lock); return ERR_INVALID_ARG; }
     memset(info,0,sizeof(*info));
     info->pixel_density=44.86f; info->resolution_x=1920; info->resolution_y=943;
     info->dead_zone_left=info->dead_zone_right=2;
     info->connection_type=0; info->connected=1; info->device_class=0;
-    pthread_mutex_lock(&lock);
     current_gamepad();
     info->connected_count=connected_count ? connected_count : 1;
     pthread_mutex_unlock(&lock);
     return 0;
 }
 static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (!param) return ERR_INVALID_ARG;
     pthread_mutex_lock(&lock);
+    if (pad_ok_handle_locked(handle)) { pthread_mutex_unlock(&lock); return ERR_INVALID_HANDLE; }
+    if (!param) { pthread_mutex_unlock(&lock); return ERR_INVALID_ARG; }
     if(bbgpu_uwp_active())detroit_rumble_set(param[0],param[1]);
     else {
         SDL_Gamepad *g=current_gamepad();
@@ -1165,25 +1190,32 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
-static ABI int32_t pad_ok_handle(int32_t handle) { return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE; }
+static ABI int32_t pad_ok_handle(int32_t handle) {
+    pthread_mutex_lock(&lock);
+    int32_t result=pad_ok_handle_locked(handle);
+    pthread_mutex_unlock(&lock);
+    return result;
+}
 static ABI int32_t pad_ok_handle_flag(int32_t handle, uint8_t flag) { (void)flag; return pad_ok_handle(handle); }
 static ABI int32_t pad_reset_orientation(int32_t handle) {
     pthread_mutex_lock(&lock);
-    int32_t r=pad_ok_handle(handle);
-    if(!r){detroit_motion_reset();latest_report_valid=0;}
+    int32_t r=pad_ok_handle_locked(handle);
+    if(!r){detroit_motion_reset_orientation();latest_report_valid=0;}
     pthread_mutex_unlock(&lock);return r;
 }
 static ABI int32_t pad_motion_state(int32_t handle,uint8_t flag) {
     pthread_mutex_lock(&lock);
-    int32_t r=pad_ok_handle(handle);
-    if(!r){detroit_motion_enabled=flag!=0;detroit_motion_reset();latest_report_valid=0;}
+    int32_t r=pad_ok_handle_locked(handle);
+    if(!r){detroit_motion_enabled=flag!=0;detroit_motion_reset_orientation();latest_report_valid=0;}
     pthread_mutex_unlock(&lock);return r;
 }
 static ABI int32_t pad_set_lightbar(int32_t handle,const uint8_t *color) {
-    if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
-    if (!color) return ERR_INVALID_ARG;
-    if (color[0]<13 && color[1]<13 && color[2]<13) return (int32_t)UINT32_C(0x80920006);
     pthread_mutex_lock(&lock);
+    if (pad_ok_handle_locked(handle)) { pthread_mutex_unlock(&lock); return ERR_INVALID_HANDLE; }
+    if (!color) { pthread_mutex_unlock(&lock); return ERR_INVALID_ARG; }
+    if (color[0]<13 && color[1]<13 && color[2]<13) {
+        pthread_mutex_unlock(&lock); return (int32_t)UINT32_C(0x80920006);
+    }
     memcpy(lightbar,color,sizeof(lightbar));
     SDL_Gamepad *g=current_gamepad();
     if (g) SDL_SetGamepadLED(g,lightbar[0],lightbar[1],lightbar[2]);

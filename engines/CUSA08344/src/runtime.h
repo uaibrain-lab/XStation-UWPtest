@@ -64,10 +64,13 @@ uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *n
 uintptr_t runtime_kernel_resolve(const char *name);
 uintptr_t runtime_file_resolve(const char *name);
 uintptr_t runtime_services_resolve(const char *name);
+int runtime_services_explicit_stub(uintptr_t address);
 void runtime_file_report(void);
 void runtime_file_configure(const char *app0, const char *user);
 int runtime_file_mount(const char *guest, const char *host);
-void runtime_file_unmount(const char *guest);
+int runtime_file_mount_mode(const char *guest, const char *host, int read_only);
+/* Returns 0 or a host errno (EBUSY while a save mount is referenced). */
+int runtime_file_unmount(const char *guest);
 int runtime_file_translate(const char *guest, char *out, size_t size);
 int64_t runtime_file_open(const char *path, int flags, int mode);
 int64_t runtime_file_close(int fd);
@@ -100,9 +103,11 @@ int runtime_rebirth_free_level(int level);
 void runtime_savedata_configure(const char *title);
 uintptr_t runtime_savedata_resolve(const char *name);
 uintptr_t runtime_gow_resolve(const char *name); /* runtime_gow.c: God of War (2018) imports */
+int runtime_detroit_explicit_stub(uintptr_t address);
 uintptr_t runtime_detroit_resolve(const char *name); /* runtime_detroit.c: Detroit: Become Human imports (2026-11-08) */
 uintptr_t runtime_jobmanager_resolve(const char *name); /* runtime_jobmanager.c: sce::Job::JobManager */
 void runtime_savedata_report(void);
 int runtime_savedata_load_info(int32_t user,const char *title,const char *directory,void *out,size_t size);
 void runtime_thread_attach_host(const char *name);
 #endif
+
