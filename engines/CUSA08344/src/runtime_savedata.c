@@ -296,10 +296,16 @@ static ABI int32_t save_umount(const MountPoint *point) {
     pthread_mutex_lock(&lock);
     if (!initialized) { pthread_mutex_unlock(&lock); return ERR_NOT_INITIALIZED; }
     int slot=slot_of(point);
-    if (slot>=0) { runtime_file_unmount(point->data); slots[slot].used=0; }
+    int32_t result=ERR_NOT_FOUND;
+    if (slot>=0) {
+        int e=runtime_file_unmount(point->data);
+        if (e==EBUSY) result=ERR_BUSY;
+        else if (e) result=ERR_INTERNAL;
+        else { slots[slot].used=0; result=0; }
+    }
     pthread_mutex_unlock(&lock);
-    if (slot>=0) runtime_quit_on_save_done();
-    return slot>=0 ? 0 : ERR_NOT_FOUND;
+    if (!result) runtime_quit_on_save_done();
+    return result;
 }
 int runtime_savedata_mounted(void) {
     pthread_mutex_lock(&lock);

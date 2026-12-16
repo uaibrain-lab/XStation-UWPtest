@@ -69,7 +69,8 @@ void runtime_file_report(void);
 void runtime_file_configure(const char *app0, const char *user);
 int runtime_file_mount(const char *guest, const char *host);
 int runtime_file_mount_mode(const char *guest, const char *host, int read_only);
-void runtime_file_unmount(const char *guest);
+/* Returns 0 or a host errno (EBUSY while a save mount is referenced). */
+int runtime_file_unmount(const char *guest);
 int runtime_file_translate(const char *guest, char *out, size_t size);
 int64_t runtime_file_open(const char *path, int flags, int mode);
 int64_t runtime_file_close(int fd);
