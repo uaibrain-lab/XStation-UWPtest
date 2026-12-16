@@ -6,6 +6,11 @@ on:
       - 'engines/CUSA08344/src/runtime_file.c'
       - 'engines/CUSA08344/src/runtime_savedata.c'
       - 'engines/CUSA08344/src/runtime.h'
+      - 'engines/CUSA08344/src/probe.c'
+      - 'engines/CUSA08344/src/runtime_import_report.h'
+      - 'engines/CUSA08344/src/runtime_detroit.c'
+      - 'engines/CUSA08344/src/runtime_services.c'
+      - 'engines/CUSA08344/tests/test_detroit_import_report.py'
       - 'engines/CUSA08344/tests/test_detroit_save*.py'
       - '.github/workflows/detroit-runtime-compat.yml'
   workflow_dispatch:
@@ -30,3 +35,6 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_save_metadata.py
       - name: SaveData termination and session lifecycle
         run: python3 engines/CUSA08344/tests/test_detroit_save_lifecycle.py
+
+      - name: Import relocation provenance report
+        run: python3 engines/CUSA08344/tests/test_detroit_import_report.py

@@ -457,3 +457,20 @@ static const RuntimeExport exports[]={
     {"_ZN3sce7Toolkit2NP2V24Core8ResponseINS2_11UserProfile10NpProfilesEED1Ev",tk_nothing},
 };
 uintptr_t runtime_detroit_resolve(const char *name) { return RUNTIME_LOOKUP(exports,name); }
+/* Classify the selected address, not the requested name. Aliases are covered
+ * without incorrectly labeling a different provider's implementation. */
+int runtime_detroit_explicit_stub(uintptr_t address) {
+    static const uintptr_t stubs[]={
+        (uintptr_t)hmd_ok,(uintptr_t)hmd_align,(uintptr_t)hmd_garlic_size,(uintptr_t)hmd_onion_size,
+        (uintptr_t)dialog_ok,(uintptr_t)dialog_finished,(uintptr_t)hmd_setup_result,
+        (uintptr_t)move_close,(uintptr_t)move_no_controller,(uintptr_t)camera_attached,
+        (uintptr_t)camera_open,(uintptr_t)camera_not_open,(uintptr_t)vr_tracker_none,
+        (uintptr_t)video_recording_ok,(uintptr_t)video_recording_mem,
+        (uintptr_t)companion_ok,(uintptr_t)companion_event,(uintptr_t)streaming_ok,
+        (uintptr_t)streaming_status2,(uintptr_t)streaming_count,(uintptr_t)mastering_ok,
+        (uintptr_t)user_initialize2,(uintptr_t)disable_music_player,(uintptr_t)save_backup,
+        (uintptr_t)save_mount_info,(uintptr_t)tk_nothing,(uintptr_t)tk_ok,(uintptr_t)tk_profiles
+    };
+    for (size_t i=0;i<sizeof(stubs)/sizeof(*stubs);++i) if (address==stubs[i]) return 1;
+    return 0;
+}

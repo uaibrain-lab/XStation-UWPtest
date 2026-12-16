@@ -912,3 +912,12 @@ uintptr_t runtime_services_resolve(const char *name) {
     }
     return RUNTIME_LOOKUP(exports,name);
 }
+/* Explicit offline/no-op providers; a live forwarding address is not a stub. */
+int runtime_services_explicit_stub(uintptr_t address) {
+    static const uintptr_t stubs[]={
+        (uintptr_t)net_unreachable,(uintptr_t)ok_void,(uintptr_t)http_fail,(uintptr_t)np_signed_out,
+        (uintptr_t)voice_read,(uintptr_t)voice_write,(uintptr_t)audio_in_open
+    };
+    for (size_t i=0;i<sizeof(stubs)/sizeof(*stubs);++i) if (address==stubs[i]) return 1;
+    return 0;
+}
