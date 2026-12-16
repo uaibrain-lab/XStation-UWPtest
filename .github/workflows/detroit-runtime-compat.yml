@@ -10,6 +10,7 @@ on:
       - 'engines/CUSA08344/src/runtime_import_report.h'
       - 'engines/CUSA08344/src/runtime_detroit.c'
       - 'engines/CUSA08344/src/runtime_services.c'
+      - 'engines/CUSA08344/src/runtime_text_input.h'
       - 'engines/CUSA08344/tests/test_detroit_import_report.py'
       - 'engines/CUSA08344/tests/test_detroit_save*.py'
       - '.github/workflows/detroit-runtime-compat.yml'
@@ -44,5 +45,7 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_save_close_errors.py
       - name: SaveData pre-close storage failures and in-flight mutations
         run: python3 engines/CUSA08344/tests/test_detroit_save_write_errors.py
+      - name: SaveDataDialog rejected-open result isolation
+        run: python3 engines/CUSA08344/tests/test_detroit_save_dialog.py
       - name: Import relocation provenance report
         run: python3 engines/CUSA08344/tests/test_detroit_import_report.py

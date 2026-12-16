@@ -328,14 +328,19 @@ _Static_assert(sizeof(SaveDialogItems)==96,"Save dialog items ABI");
 static pthread_mutex_t save_dialog_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint32_t save_progress_value;
 static void *save_dialog_user;
-static uint32_t save_dialog_mode=5,save_dialog_result,save_dialog_button,save_system_kind;
-static int32_t save_dialog_user_id;
-static char save_dialog_title[10],save_selection[32],save_choices[33][32],save_prompt[2048];
-static unsigned save_choice_count;
-/* BB_SAVE_PICK=<save directory or list number>: scripted runs pick that save in the list
- * without the host dialog (a XAML dialog the pad injection cannot reach). */
-static unsigned save_auto_pick;
-static int save_system_begin(const SaveDialogParam *param) {
+static uint32_t save_dialog_mode=5,save_dialog_result,save_dialog_button;
+/* Build a new input session without touching the result of a finished dialog.
+ * Publish it under save_dialog_lock only after validation and host begin succeed. */
+typedef struct {
+    int32_t user_id;
+    uint32_t system_kind;
+    char title[10],selection[32],choices[33][32],prompt[2048];
+    unsigned choice_count;
+    /* BB_SAVE_PICK=<save directory or number>, for scripted load lists only. */
+    unsigned auto_pick;
+} SaveDialogInput;
+static SaveDialogInput save_input;
+static int save_system_begin(const SaveDialogParam *param,SaveDialogInput *next) {
     const SaveSystemMessage *message=param->system_message;
     const SaveDialogItems *items=param->items;
     if (!message) return (int32_t)0x80B8000D;
@@ -366,113 +371,109 @@ static int save_system_begin(const SaveDialogParam *param) {
     if (message->type==3 && !selection[0]) return (int32_t)0x80B8000A;
     const char *initial="YES";
     if (message->type==3) {
-        snprintf(save_prompt,sizeof(save_prompt),
+        snprintf(next->prompt,sizeof(next->prompt),
                  "Overwrite saved game?\nSave slot: %s\nConfirm replaces this save. Cancel keeps the existing save.\n"
                  "YES is preselected; you may enter NO to keep it.",selection);
     } else if (message->type==2) {
         const char *action=param->type==1 ? "Save" : param->type==2 ? "Load" : "Delete";
-        snprintf(save_prompt,sizeof(save_prompt),
+        snprintf(next->prompt,sizeof(next->prompt),
                  "%s saved game?\nSave slot: %s\nConfirm continues. Cancel leaves saves unchanged.\n"
                  "YES is preselected; you may enter NO to decline.",action,selection[0] ? selection : "new save");
     } else {
         const char *action=param->type==1 ? "Saving finished" : param->type==2 ? "Loading finished" : "Deletion finished";
-        snprintf(save_prompt,sizeof(save_prompt),"%s.\nSave slot: %s\nSelect Confirm to return to the game.",
+        snprintf(next->prompt,sizeof(next->prompt),"%s.\nSave slot: %s\nSelect Confirm to return to the game.",
                  action,selection[0] ? selection : "current save");
         initial="";
     }
-    if (!runtime_text_input_begin(initial,save_prompt)) return (int32_t)0x80B8000F;
-    memcpy(save_selection,selection,sizeof(save_selection));
-    memcpy(save_dialog_title,title,sizeof(save_dialog_title));
-    save_dialog_user_id=user;
-    save_system_kind=message->type;
+    if (!runtime_text_input_begin(initial,next->prompt)) return (int32_t)0x80B8000F;
+    memcpy(next->selection,selection,sizeof(next->selection));
+    memcpy(next->title,title,sizeof(next->title));
+    next->user_id=user;
+    next->system_kind=message->type;
     printf("SaveDataDialog: system message %u awaiting input for %s\n",message->type,
            selection[0] ? selection : "new save");
     return 0;
 }
-static int save_list_begin(const SaveDialogParam *param) {
+static int save_list_begin(const SaveDialogParam *param,SaveDialogInput *next) {
     const SaveDialogItems *items=param->items;
     if (!items || items->user<0 || items->count>32 || (items->count && !items->directories))
         return (int32_t)0x80B8000A;
     if (param->type!=1 && param->type!=2) return (int32_t)0x80B8000F;
-    save_choice_count=0;
-    memset(save_choices,0,sizeof(save_choices));
-    size_t used=(size_t)snprintf(save_prompt,sizeof(save_prompt),"%s save slot\nType a number, then confirm. Cancel leaves saves unchanged.\n",
+    size_t used=(size_t)snprintf(next->prompt,sizeof(next->prompt),"%s save slot\nType a number, then confirm. Cancel leaves saves unchanged.\n",
         param->type==1 ? "Choose" : "Load");
     if (items->new_item && param->type==1) {
-        ++save_choice_count;
-        used+=(size_t)snprintf(save_prompt+used,sizeof(save_prompt)-used,"1: New save\n");
+        ++next->choice_count;
+        used+=(size_t)snprintf(next->prompt+used,sizeof(next->prompt)-used,"1: New save\n");
     }
     for (uint32_t i=0;i<items->count;++i) {
         if (!memchr(items->directories[i],0,32) || !items->directories[i][0]) return (int32_t)0x80B8000A;
-        memcpy(save_choices[save_choice_count],items->directories[i],32);
-        ++save_choice_count;
-        int written=snprintf(save_prompt+used,sizeof(save_prompt)-used,"%u: %s\n",save_choice_count,items->directories[i]);
-        if (written<0 || (size_t)written>=sizeof(save_prompt)-used) return (int32_t)0x80B8000A;
+        memcpy(next->choices[next->choice_count],items->directories[i],32);
+        ++next->choice_count;
+        int written=snprintf(next->prompt+used,sizeof(next->prompt)-used,"%u: %s\n",next->choice_count,items->directories[i]);
+        if (written<0 || (size_t)written>=sizeof(next->prompt)-used) return (int32_t)0x80B8000A;
         used+=(size_t)written;
     }
-    if (!save_choice_count) return (int32_t)0x80B8000F;
-    save_dialog_user_id=items->user;
-    memset(save_dialog_title,0,sizeof(save_dialog_title));
+    if (!next->choice_count) return (int32_t)0x80B8000F;
+    next->user_id=items->user;
     if (items->title) {
-        if (!memchr(items->title,0,sizeof(save_dialog_title))) return (int32_t)0x80B8000A;
-        memcpy(save_dialog_title,items->title,sizeof(save_dialog_title));
+        if (!memchr(items->title,0,sizeof(next->title))) return (int32_t)0x80B8000A;
+        memcpy(next->title,items->title,sizeof(next->title));
     }
     const char *pick=getenv("BB_SAVE_PICK");
-    save_auto_pick=0;
     if (pick && *pick && param->type==2) { /* load lists only: never picks where to save */
-        for (unsigned i=0;i<save_choice_count;++i)
-            if (!strcmp(save_choices[i],pick)) save_auto_pick=i+1;
-        if (!save_auto_pick) {
+        for (unsigned i=0;i<next->choice_count;++i)
+            if (!strcmp(next->choices[i],pick)) next->auto_pick=i+1;
+        if (!next->auto_pick) {
             char *end=NULL; unsigned long n=strtoul(pick,&end,10);
-            if (end && !*end && n>=1 && n<=save_choice_count) save_auto_pick=(unsigned)n;
+            if (end && !*end && n>=1 && n<=next->choice_count) next->auto_pick=(unsigned)n;
         }
         printf("SaveDataDialog: %s list of %u, BB_SAVE_PICK=%s -> %u\n",param->type==1 ? "save" : "load",
-               save_choice_count,pick,save_auto_pick);
-        if (save_auto_pick) return 0;
+               next->choice_count,pick,next->auto_pick);
+        if (next->auto_pick) return 0;
     }
-    if (!runtime_text_input_begin("1",save_prompt)) return (int32_t)0x80B8000F;
+    if (!runtime_text_input_begin("1",next->prompt)) return (int32_t)0x80B8000F;
     return 0;
 }
 static void save_poll_selection(void) {
     if (dialogs[2].status!=2 || (save_dialog_mode!=1 && save_dialog_mode!=3)) return;
-    if (save_dialog_mode==1 && save_auto_pick) {
-        memcpy(save_selection,save_choices[save_auto_pick-1],sizeof(save_selection));
-        save_auto_pick=0;
+    if (save_dialog_mode==1 && save_input.auto_pick) {
+        memcpy(save_input.selection,save_input.choices[save_input.auto_pick-1],sizeof(save_input.selection));
+        save_input.auto_pick=0;
         save_dialog_result=0; dialogs[2].status=3;
-        printf("SaveDataDialog: confirmed %s (BB_SAVE_PICK)\n",save_selection[0] ? save_selection : "new save");
+        printf("SaveDataDialog: confirmed %s (BB_SAVE_PICK)\n",save_input.selection[0] ? save_input.selection : "new save");
         return;
     }
     char text[64]; int state=runtime_text_input_poll(text,sizeof(text));
     if (!state) return;
     if (state==2) { save_dialog_result=1; save_dialog_button=0; dialogs[2].status=3; return; }
     if (save_dialog_mode==3) {
-        if (save_system_kind==7 || !SDL_strcasecmp(text,"YES") || !strcmp(text,"1")) {
+        if (save_input.system_kind==7 || !SDL_strcasecmp(text,"YES") || !strcmp(text,"1")) {
             save_dialog_result=0; save_dialog_button=1; dialogs[2].status=3;
         } else if (!SDL_strcasecmp(text,"NO") || !strcmp(text,"2")) {
             save_dialog_result=0; save_dialog_button=2; dialogs[2].status=3;
         } else {
-            if (!runtime_text_input_begin("",save_prompt)) {
+            if (!runtime_text_input_begin("",save_input.prompt)) {
                 save_dialog_result=1; save_dialog_button=0; dialogs[2].status=3;
             }
             return;
         }
-        printf("SaveDataDialog: system message %u answered %s\n",save_system_kind,save_dialog_button==1 ? "YES" : "NO");
+        printf("SaveDataDialog: system message %u answered %s\n",save_input.system_kind,save_dialog_button==1 ? "YES" : "NO");
         return;
     }
     char *end=NULL; unsigned long number=strtoul(text,&end,10);
-    if (!text[0] || !end || *end || number<1 || number>save_choice_count) {
-        if (!runtime_text_input_begin("1",save_prompt)) { save_dialog_result=1; dialogs[2].status=3; }
+    if (!text[0] || !end || *end || number<1 || number>save_input.choice_count) {
+        if (!runtime_text_input_begin("1",save_input.prompt)) { save_dialog_result=1; dialogs[2].status=3; }
         return;
     }
-    memcpy(save_selection,save_choices[number-1],sizeof(save_selection));
+    memcpy(save_input.selection,save_input.choices[number-1],sizeof(save_input.selection));
     save_dialog_result=0; dialogs[2].status=3;
-    printf("SaveDataDialog: confirmed %s\n",save_selection[0] ? save_selection : "new save");
+    printf("SaveDataDialog: confirmed %s\n",save_input.selection[0] ? save_input.selection : "new save");
 }
 static ABI int32_t save_init(void) {
     if (!common_initialized) return (int32_t)0x80B80001;
     pthread_mutex_lock(&save_dialog_lock);
     int32_t result=dialog_init(2);
-    if (!result) { save_progress_value=0; save_dialog_user=NULL; save_dialog_button=save_system_kind=0; }
+    if (!result) { save_progress_value=0; save_dialog_user=NULL; save_dialog_button=0; save_input=(SaveDialogInput){0}; }
     pthread_mutex_unlock(&save_dialog_lock);
     return result;
 }
@@ -483,14 +484,18 @@ static ABI int32_t save_open(const SaveDialogParam *param) {
     else if (!param) result=(int32_t)0x80B8000D;
     else if (param->size!=sizeof(*param) || param->base.size!=sizeof(param->base)) result=(int32_t)0x80B8000A;
     else if (param->mode==1) {
-        result=save_list_begin(param);
+        SaveDialogInput next={0};
+        result=save_list_begin(param,&next);
         if (!result) {
-            save_dialog_mode=1; save_dialog_result=save_dialog_button=0; memset(save_selection,0,sizeof(save_selection));
+            save_input=next;
+            save_dialog_mode=1; save_dialog_result=save_dialog_button=0;
             save_dialog_user=param->user; dialogs[2].status=2;
         }
     } else if (param->mode==3) {
-        result=save_system_begin(param);
+        SaveDialogInput next={0};
+        result=save_system_begin(param,&next);
         if (!result) {
+            save_input=next;
             save_dialog_mode=3; save_dialog_result=save_dialog_button=0;
             save_dialog_user=param->user; dialogs[2].status=2;
         }
@@ -501,7 +506,7 @@ static ABI int32_t save_open(const SaveDialogParam *param) {
     else if (param->progress->type) result=(int32_t)0x80B8000A;
     else {
         dialogs[2].status=2; save_dialog_mode=5; save_dialog_result=save_dialog_button=0;
-        save_progress_value=0; save_dialog_user=param->user;
+        save_progress_value=0; save_dialog_user=param->user; save_input=(SaveDialogInput){0};
         puts("SaveDataDialog: progress started (runtime log; no system dialog drawn)");
     }
     pthread_mutex_unlock(&save_dialog_lock);
@@ -537,10 +542,10 @@ static ABI int32_t save_result(SaveDialogResult *out) {
     else {
         out->mode=save_dialog_mode; out->result=save_dialog_result; out->button=save_dialog_button; out->user=save_dialog_user;
         if ((save_dialog_mode==1 || save_dialog_mode==3) && !save_dialog_result) {
-            if (out->directory) memcpy(out->directory,save_selection,sizeof(save_selection));
-            if (out->parameter && save_selection[0]) {
+            if (out->directory) memcpy(out->directory,save_input.selection,sizeof(save_input.selection));
+            if (out->parameter && save_input.selection[0]) {
                 unsigned char info[1328];
-                if (!runtime_savedata_load_info(save_dialog_user_id,save_dialog_title,save_selection,info,sizeof(info)))
+                if (!runtime_savedata_load_info(save_input.user_id,save_input.title,save_input.selection,info,sizeof(info)))
                     memcpy(out->parameter,info,sizeof(info));
             }
         }
@@ -554,7 +559,7 @@ static ABI int32_t save_term(void) {
         pthread_mutex_unlock(&save_dialog_lock); return (int32_t)0x80B80008;
     }
     int32_t result=dialog_term(2);
-    if (!result) { save_progress_value=0; save_dialog_user=NULL; }
+    if (!result) { save_progress_value=0; save_dialog_user=NULL; save_input=(SaveDialogInput){0}; }
     pthread_mutex_unlock(&save_dialog_lock); return result;
 }
 static ABI int32_t profile_result(void *result) { if (result) memset(result,0,4); return 0; }
