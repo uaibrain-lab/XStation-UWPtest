@@ -158,9 +158,9 @@ static float a3d_sample(const void *data,uint32_t format,size_t index) {
     if(format==0){int16_t v;memcpy(&v,(const char*)data+index*2,2);return v/32768.f;}
     float v;memcpy(&v,(const char*)data+index*4,4);return isfinite(v)?v:0.f;
 }
-static int32_t a3d_enqueue(A3dPort *p,A3dQueue *q,uint32_t channels,uint32_t format,const void *data,uint32_t samples) {
+static int32_t a3d_enqueue(A3dPort *p,A3dQueue *q,uint32_t occupied,uint32_t channels,uint32_t format,const void *data,uint32_t samples) {
     if(!data||!samples||format>1||(channels!=1&&channels!=2&&channels!=6&&channels!=8))return A3D_INVALID_PARAMETER;
-    if(q->count>=p->depth)return A3D_NOT_READY;
+    if(occupied>=p->depth||q->count>=p->depth-occupied)return A3D_NOT_READY;
     A3dFrame *f=calloc(1,sizeof(*f)+(size_t)p->granularity*2*sizeof(float));
     if(!f)return A3D_OUT_OF_RESOURCES;
     uint32_t n=samples<p->granularity?samples:p->granularity;
@@ -273,12 +273,12 @@ static ABI int32_t a3d_object_unreserve(uint32_t id,uint32_t object) {
     if(o){if(o->pcm.count)o->retired=1;else memset(o,0,sizeof(*o));}
     pthread_mutex_unlock(&p->lock);return 0;
 }
-static int32_t a3d_apply_attribute(A3dPort *p,A3dObject *o,uint32_t attr,const void *value,uint64_t size) {
+static int32_t a3d_apply_attribute(A3dPort *p,A3dObject *o,uint32_t occupied,uint32_t attr,const void *value,uint64_t size) {
     if(attr==7){a3d_queue_clear(&o->pcm);o->gain=0.f;return 0;}
     if(attr==1){
         if(!value||size<sizeof(A3dPcm))return A3D_INVALID_PARAMETER;
         A3dPcm pcm;memcpy(&pcm,value,sizeof(pcm));
-        return a3d_enqueue(p,&o->pcm,1,pcm.format,pcm.buffer,pcm.samples);
+        return a3d_enqueue(p,&o->pcm,occupied,1,pcm.format,pcm.buffer,pcm.samples);
     }
     if(attr==5){
         if(!value||size<sizeof(float))return A3D_INVALID_PARAMETER;
@@ -290,7 +290,7 @@ static int32_t a3d_apply_attribute(A3dPort *p,A3dObject *o,uint32_t attr,const v
 }
 static ABI int32_t a3d_object_set_attribute(uint32_t id,uint32_t object,uint32_t attr,const void *value,uint64_t size) {
     A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
-    A3dObject *o=a3d_object(p,object);int32_t r=o?a3d_apply_attribute(p,o,attr,value,size):0;
+    A3dObject *o=a3d_object(p,object);int32_t r=o?a3d_apply_attribute(p,o,0,attr,value,size):0;
     pthread_mutex_unlock(&p->lock);return r;
 }
 static ABI int32_t a3d_object_set_attributes(uint32_t id,uint32_t object,uint64_t count,const A3dAttribute *attrs) {
@@ -298,8 +298,25 @@ static ABI int32_t a3d_object_set_attributes(uint32_t id,uint32_t object,uint64_
     A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
     A3dObject *o=a3d_object(p,object);int32_t r=0;
     if(o){
-        for(uint64_t i=0;i<count;++i)if(attrs[i].id==7){a3d_apply_attribute(p,o,7,NULL,0);break;}
-        for(uint64_t i=0;i<count&&!r;++i)if(attrs[i].id!=7)r=a3d_apply_attribute(p,o,attrs[i].id,attrs[i].value,attrs[i].size);
+        /* Failure returns no accepted-attribute count. Prepare the batch off
+         * the live queue so a retry cannot duplicate PCM or lose old audio.
+         * Preserve the existing rule that reset precedes all other attrs. */
+        int reset=0;
+        for(uint64_t i=0;i<count;++i)if(attrs[i].id==7){reset=1;break;}
+        A3dObject staged={.gain=reset?0.f:o->gain};
+        uint32_t occupied=reset?0:o->pcm.count;
+        for(uint64_t i=0;i<count&&!r;++i)
+            if(attrs[i].id!=7)r=a3d_apply_attribute(p,&staged,occupied,attrs[i].id,attrs[i].value,attrs[i].size);
+        if(r)a3d_queue_clear(&staged.pcm);
+        else{
+            if(reset)a3d_queue_clear(&o->pcm);
+            if(staged.pcm.head){
+                if(o->pcm.tail)o->pcm.tail->next=staged.pcm.head;
+                else o->pcm.head=staged.pcm.head;
+                o->pcm.tail=staged.pcm.tail;o->pcm.count+=staged.pcm.count;
+            }
+            o->gain=staged.gain;
+        }
     }
     pthread_mutex_unlock(&p->lock);return r;
 }
@@ -309,7 +326,7 @@ static ABI int32_t a3d_port_ok(uint32_t id) {
 }
 static ABI int32_t a3d_bed_write(uint32_t id,uint32_t channels,uint32_t format,const void *buffer,uint32_t samples) {
     A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
-    int32_t r=a3d_enqueue(p,&p->bed,channels,format,buffer,samples);pthread_mutex_unlock(&p->lock);return r;
+    int32_t r=a3d_enqueue(p,&p->bed,0,channels,format,buffer,samples);pthread_mutex_unlock(&p->lock);return r;
 }
 static ABI int32_t a3d_port_advance(uint32_t id) {
     A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;

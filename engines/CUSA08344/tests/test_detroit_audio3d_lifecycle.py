@@ -40,6 +40,7 @@ fixture = r'''
 #include <unistd.h>
 
 #define INVALID_PORT ((int32_t)0x80EA0002)
+#define INVALID_PARAMETER ((int32_t)0x80EA0004)
 #define NOT_READY ((int32_t)0x80EA0007)
 #define OUT_OF_RESOURCES ((int32_t)0x80EA0006)
 #define FRAMES 48
@@ -94,6 +95,26 @@ bool SDL_PutAudioStreamData(SDL_AudioStream *s,const void *data,int size){
     memcpy(last_pcm,data,BYTES);++submissions;return true;
 }
 const char *SDL_GetError(void){return "injected SDL error";}
+/* Fail a specific host allocation, leaving earlier allocations successful. */
+static int calloc_fail_after=-1;
+static void *live_allocs[64];
+void *__real_calloc(size_t count,size_t size);
+void __real_free(void *p);
+void *__wrap_calloc(size_t count,size_t size){
+    if(calloc_fail_after==0){calloc_fail_after=-1;return NULL;}
+    if(calloc_fail_after>0)--calloc_fail_after;
+    void *p=__real_calloc(count,size);
+    if(p){
+        unsigned i=0;
+        while(i<64&&live_allocs[i])++i;
+        assert(i<64);live_allocs[i]=p;
+    }
+    return p;
+}
+void __wrap_free(void *p){
+    if(p)for(unsigned i=0;i<64;++i)if(live_allocs[i]==p){live_allocs[i]=NULL;break;}
+    __real_free(p);
+}
 static int32_t guest_errno;
 int32_t *runtime_errno(void){return &guest_errno;}
 uintptr_t runtime_lookup(const RuntimeExport *t,size_t n,const char *name){
@@ -113,6 +134,12 @@ typedef int32_t (ABI *Port)(uint32_t);
 typedef int32_t (ABI *Push)(uint32_t,uint32_t);
 typedef int32_t (ABI *Bed)(uint32_t,uint32_t,uint32_t,const void*,uint32_t);
 typedef int32_t (ABI *Level)(uint32_t,uint32_t*,uint32_t*);
+typedef struct { uint32_t format,pad; const void *buffer; uint32_t samples,pad2; } Pcm;
+typedef struct { uint32_t id,pad; const void *value; uint64_t size; } Attr;
+typedef int32_t (ABI *Reserve)(uint32_t,uint32_t*);
+typedef int32_t (ABI *SetAttrs)(uint32_t,uint32_t,uint64_t,const Attr*);
+static Reserve reserve;
+static SetAttrs set_attrs;
 static Initialize init;
 static Terminate term;
 static Open open_port;
@@ -153,6 +180,72 @@ static void ordinary(void){
     assert(!push(id,1));expect_level(id,1);
     assert(!flush(id));expect_level(id,0);
     assert(!close_port(id));assert(flush(id)==INVALID_PORT);
+}
+
+
+static void make_pcm(Pcm *pcm,float *samples,float value){
+    for(unsigned i=0;i<FRAMES;++i)samples[i]=value;
+    *pcm=(Pcm){.format=1,.buffer=samples,.samples=FRAMES};
+}
+static uint32_t object_valid(uint32_t id){
+    uint32_t object=UINT32_MAX;assert(!reserve(id,&object));assert(object&&object!=UINT32_MAX);
+    return object;
+}
+static void play_object(uint32_t id,float expected){
+    assert(!advance(id));
+    fprintf(stderr,"object PCM=%g expected=%g\n",last_pcm[0],expected);
+    expect_pcm(expected,expected);
+    assert(!flush(id));
+}
+static void batch_backpressure(void){
+    uint32_t id=open_valid(),object=object_valid(id);
+    float a[FRAMES],b[FRAMES],c[FRAMES],gain=1.f;
+    Pcm pa,pb,pc;make_pcm(&pa,a,.25f);make_pcm(&pb,b,.5f);make_pcm(&pc,c,.75f);
+    Attr first[]={{.id=5,.value=&gain,.size=sizeof(gain)},{.id=1,.value=&pa,.size=sizeof(pa)}};
+    Attr batch[]={{.id=1,.value=&pb,.size=sizeof(pb)},{.id=1,.value=&pc,.size=sizeof(pc)}};
+    assert(!set_attrs(id,object,2,first));
+    assert(set_attrs(id,object,2,batch)==NOT_READY);
+    play_object(id,.25f);
+    int32_t retry=set_attrs(id,object,2,batch);
+    fprintf(stderr,"batch retry after one quantum: result=0x%08x expected=0\n",(unsigned)retry);
+    assert(!retry);
+    play_object(id,.5f);play_object(id,.75f);play_object(id,0.f);
+    assert(!close_port(id));
+}
+static void batch_reset(void){
+    uint32_t id=open_valid(),object=object_valid(id);
+    float a[FRAMES],b[FRAMES],c[FRAMES],gain=1.f,half=.5f;
+    Pcm pa,pb,pc;make_pcm(&pa,a,.25f);make_pcm(&pb,b,.5f);make_pcm(&pc,c,.75f);
+    Attr first[]={{.id=5,.value=&gain,.size=sizeof(gain)},{.id=1,.value=&pa,.size=sizeof(pa)}};
+    assert(!set_attrs(id,object,2,first));
+    Attr broken[]={{.id=7},{.id=1,.value=&pb,.size=sizeof(pb)},{.id=5,.value=&gain,.size=0}};
+    assert(set_attrs(id,object,3,broken)==INVALID_PARAMETER);
+    play_object(id,.25f);play_object(id,0.f);
+    /* A successful reset still discards old queued frames and applies gain
+       before rendering, even when the reset attribute is last in the batch. */
+    assert(!set_attrs(id,object,2,first));
+    Attr replace[]={{.id=1,.value=&pc,.size=sizeof(pc)},{.id=5,.value=&half,.size=sizeof(half)},{.id=7}};
+    assert(!set_attrs(id,object,3,replace));
+    play_object(id,.375f);play_object(id,0.f);
+    assert(!close_port(id));
+}
+static void batch_allocation(void){
+    uint32_t id=open_valid(),object=object_valid(id);
+    float b[FRAMES],c[FRAMES],gain=1.f,half=.5f;
+    Pcm pb,pc;make_pcm(&pb,b,.5f);make_pcm(&pc,c,.75f);
+    Attr initial={.id=5,.value=&gain,.size=sizeof(gain)};
+    Attr batch[]={{.id=5,.value=&half,.size=sizeof(half)},
+                  {.id=1,.value=&pb,.size=sizeof(pb)},{.id=1,.value=&pc,.size=sizeof(pc)}};
+    assert(!set_attrs(id,object,1,&initial));
+    calloc_fail_after=1;
+    assert(set_attrs(id,object,3,batch)==OUT_OF_RESOURCES);
+    play_object(id,0.f);
+    /* Gain remains unchanged when a later allocation fails. */
+    Attr frame={.id=1,.value=&pb,.size=sizeof(pb)};
+    assert(!set_attrs(id,object,1,&frame));play_object(id,.5f);
+    assert(!set_attrs(id,object,3,batch));
+    play_object(id,.25f);play_object(id,.375f);play_object(id,0.f);
+    assert(!close_port(id));
 }
 
 typedef struct { uint32_t id; int blocking_push; int32_t result; } Waiter;
@@ -201,11 +294,17 @@ int main(int argc,char **argv){
     RESOLVE(push,Push,"sceAudio3dPortPush");
     RESOLVE(bed,Bed,"sceAudio3dBedWrite");
     RESOLVE(level,Level,"sceAudio3dPortGetQueueLevel");
+    RESOLVE(reserve,Reserve,"sceAudio3dObjectReserve");
+    RESOLVE(set_attrs,SetAttrs,"sceAudio3dObjectSetAttributes");
     assert(!init(0));
     if(argc==2 && !strcmp(argv[1],"flush"))recycle(0,0,0);
     else if(argc==2 && !strcmp(argv[1],"push"))recycle(1,1,2);
+    else if(argc==2 && !strcmp(argv[1],"batch"))batch_backpressure();
+    else if(argc==2 && !strcmp(argv[1],"reset"))batch_reset();
+    else if(argc==2 && !strcmp(argv[1],"alloc"))batch_allocation();
     else {
         ordinary();
+        batch_backpressure();batch_reset();batch_allocation();
         recycle(0,0,0);
         recycle(1,1,2);
         /* A failed backend open cannot publish a port or leak a stream. */
@@ -218,7 +317,8 @@ int main(int argc,char **argv){
         unsetenv("BB_AUDIO");
     }
     assert(!term());assert(created==destroyed);
-    puts("PASS: Audio3d wait lifetime, new queue isolation, normal pacing, PCM retry/order, and stream cleanup");
+    for(unsigned i=0;i<64;++i)assert(!live_allocs[i]);
+    puts("PASS: Audio3d wait lifetime, new queue isolation, normal pacing, PCM retry/order, atomic object attribute batches and stream cleanup");
     return 0;
 }
 '''
@@ -231,5 +331,5 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-pthread",
                     "-I", str(p), "-I", str(src), str(c),
                     str(src / "runtime_detroit.c"), "-Wl,--wrap=clock_gettime",
-                    "-Wl,--wrap=nanosleep", "-o", str(exe)], check=True)
+                    "-Wl,--wrap=nanosleep", "-Wl,--wrap=calloc", "-Wl,--wrap=free", "-o", str(exe)], check=True)
     subprocess.run([str(exe), *sys.argv[1:]], cwd=tmp, check=True, timeout=12)
