@@ -21,6 +21,8 @@ jobs:
           persist-credentials: false
       - name: Install cross-compilation toolchain
         run: |
+          # A third-party runner repo failing must not block the job.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 ninja-build pkg-config python3-venv python3-mako python3-packaging python3-yaml glslang-tools curl xz-utils bison flex
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
