@@ -131,6 +131,8 @@ typedef struct {
     int open, silent;
     uint32_t granularity,depth,max_objects,next_object,queued;
     uint64_t period_ns,drained_at;
+    /* Slot ids are reused; generation survives close/terminate. */
+    uint64_t generation;
     pthread_mutex_t lock;
     A3dObject *objects;
     A3dQueue bed;
@@ -237,6 +239,7 @@ static ABI int32_t a3d_port_open(int32_t user,const A3dOpen *param,uint32_t *por
             if(p->stream&&!SDL_ResumeAudioStreamDevice(p->stream)){SDL_DestroyAudioStream(p->stream);p->stream=NULL;}
         }
         if(p->objects&&p->mix&&(p->stream||p->silent)){
+            ++p->generation;
             p->open=1;*port=i;result=0;
             printf("Detroit Audio3d: port %u, %u frames, depth %u, objects %u, %s\n",i,gran,depth,max,p->silent?"explicit headless mode":"SDL stereo");fflush(stdout);
         }else{fprintf(stderr,"Detroit Audio3d: playback open failed: %s\n",SDL_GetError());a3d_release(p);}
@@ -343,12 +346,17 @@ static ABI int32_t a3d_port_advance(uint32_t id) {
     pthread_mutex_unlock(&p->lock);return r;
 }
 static int32_t a3d_wait(uint32_t id,uint32_t target) {
+    A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+    const uint64_t generation=p->generation;
     for(;;){
-        A3dPort *p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
         a3d_drain(p);uint32_t q=p->queued;uint64_t next=p->drained_at+p->period_ns;
         pthread_mutex_unlock(&p->lock);
         if(q<=target)return 0;
         sleep_until_ns(next);
+        p=a3d_lock_port(id);if(!p)return A3D_INVALID_PORT;
+        /* A close or terminate may have recycled the slot during sleep.
+         * Reject the old wait before draining or waiting on the new queue. */
+        if(p->generation!=generation){pthread_mutex_unlock(&p->lock);return A3D_INVALID_PORT;}
     }
 }
 static ABI int32_t a3d_port_push(uint32_t id,uint32_t blocking) {
