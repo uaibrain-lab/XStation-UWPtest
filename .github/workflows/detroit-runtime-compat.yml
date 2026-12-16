@@ -59,3 +59,5 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_pad_lifecycle.py
       - name: Pad virtual motion and touch gesture continuity
         run: python3 engines/CUSA08344/tests/test_detroit_pad_motion.py
+      - name: SaveData descriptor and host I/O lifetime
+        run: python3 engines/CUSA08344/tests/test_detroit_save_fd_lifetime.py

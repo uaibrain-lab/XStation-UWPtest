@@ -8,7 +8,7 @@ import tempfile
 src = (Path(__file__).resolve().parents[1] / 'src/runtime_file.c')
 # Compile the production path translation, open and close implementation.
 # The trailing platform/guest-service adapters are not needed for this test.
-production = src.read_text().split('static int host_fd(int fd)', 1)[0]
+production = src.read_text().split('static int begin_file_io(', 1)[0]
 test = r'''
 #include <assert.h>
 #include <sys/wait.h>

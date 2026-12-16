@@ -537,8 +537,9 @@ static int64_t do_close(int fd) {
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
-    /* Do not detach/reuse a transaction while a mutation or flush can
-     * still report an error. The caller may retry close after it finishes. */
+    /* Do not detach/reuse a descriptor while host I/O still owns it.
+     * A read can otherwise hit an unrelated, recycled host fd; a mutation
+     * can alter that file or report its error to a new transaction. */
     if (f->active_io) { pthread_mutex_unlock(&lock); return -EBUSY; }
     File closed=*f;
     *f=(File){0};
@@ -558,16 +559,11 @@ static int64_t do_close(int fd) {
     release_mount(closed.lease);
     return result;
 }
-static int host_fd(int fd) {
-    if (fd>=0 && fd<3) return fd;
-    File *f=get(fd);
-    return f ? f->host : -1;
-}
-/* Only transactional descriptors need this pin and sticky storage error.
- * Validation and retryable errors (including EINTR/EAGAIN) do not poison a
- * transaction. Positive short writes remain the guest's responsibility. */
-static int begin_file_io(int fd,int writing,File **transaction) {
-    *transaction=NULL;
+/* Every host operation pins its guest descriptor, not only transactions:
+ * close must not release/recycle the host fd while that operation is in
+ * flight. Stdio (0-2) is not managed by the guest table. */
+static int begin_file_io(int fd,int writing,File **pin) {
+    *pin=NULL;
     if (fd>=0 && fd<3) return fd;
     pthread_mutex_lock(&lock);
     File *f=get(fd);
@@ -578,7 +574,7 @@ static int begin_file_io(int fd,int writing,File **transaction) {
             if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
             f->dirty=1;
         }
-        if (f->temp) { ++f->active_io; *transaction=f; }
+        ++f->active_io; *pin=f;
     }
     pthread_mutex_unlock(&lock);
     return h;
@@ -594,11 +590,11 @@ static void remember_storage_error(File *f,int error) {
             f->io_error=error; break;
     }
 }
-static void finish_file_io(File *transaction,int error) {
-    if (!transaction) return;
+static void finish_file_io(File *pin,int storage_error) {
+    if (!pin) return;
     pthread_mutex_lock(&lock);
-    remember_storage_error(transaction,error);
-    --transaction->active_io;
+    if (storage_error) remember_storage_error(pin,storage_error);
+    --pin->active_io;
     pthread_mutex_unlock(&lock);
 }
 #ifdef _WIN32
@@ -663,7 +659,8 @@ static int bounce_worthy(const void *buffer) { return buffer && (errno==EINVAL |
  * thread, destination and result; BB_FILE_TRACE_THREAD=<substring> limits it to matching threads. */
 static void trace_io(const char *op,int fd,const void *buffer,uint64_t size,int64_t offset,int64_t result);
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
-    int h=host_fd(fd);
+    File *pin;
+    int h=begin_file_io(fd,0,&pin);
     if (h<0) return -EBADF;
     runtime_memory_io_backpressure(size);
     runtime_memory_pager_pin(buffer,size,1);
@@ -673,82 +670,109 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
         const int64_t at=host_lseek(h,0,SEEK_CUR);
         if (at>=0 && (n=bounce_pread(h,buffer,size,at))>=0) host_lseek(h,at+n,SEEK_SET);
     }
+    int e=n<0 ? (errno ? errno : EIO) : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    trace_io("read",fd,buffer,size,-1,n<0 ? -errno : n);
-    if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
+    trace_io("read",fd,buffer,size,-1,e ? -e : n);
+    finish_file_io(pin,0); /* A failed read must not poison a successful write. */
+    if (e) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,e); return -e; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
-    int h=host_fd(fd);
+    File *pin;
+    int h=begin_file_io(fd,0,&pin);
     if (h<0) return -EBADF;
     runtime_memory_io_backpressure(size);
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_write(buffer,size);
     ssize_t n=pread(h,buffer,size,offset);
     if (n<0 && bounce_worthy(buffer)) n=bounce_pread(h,buffer,size,offset);
+    int e=n<0 ? (errno ? errno : EIO) : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    trace_io("pread",fd,buffer,size,offset,n<0 ? -errno : n);
-    if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
+    trace_io("pread",fd,buffer,size,offset,e ? -e : n);
+    finish_file_io(pin,0);
+    if (e) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,e); return -e; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
-    File *transaction;
-    int h=begin_file_io(fd,1,&transaction);
+    File *pin;
+    int h=begin_file_io(fd,1,&pin);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=host_write(h,buffer,size);
-    int e=n<0 ? (errno ? errno : EIO) : transaction && size && !n ? EIO : 0;
+    int e=n<0 ? (errno ? errno : EIO) : pin && pin->temp && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    finish_file_io(transaction,e);
+    finish_file_io(pin,e);
     if (e) return -e;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
-    File *transaction;
-    int h=begin_file_io(fd,1,&transaction);
+    File *pin;
+    int h=begin_file_io(fd,1,&pin);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=pwrite(h,buffer,size,offset);
-    int e=n<0 ? (errno ? errno : EIO) : transaction && size && !n ? EIO : 0;
+    int e=n<0 ? (errno ? errno : EIO) : pin && pin->temp && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    finish_file_io(transaction,e);
+    finish_file_io(pin,e);
     return e ? -e : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
+    pthread_mutex_lock(&lock);
     File *f=get(fd);
-    if (!f) return -EBADF;
-    if (whence<0 || whence>2) return -EINVAL;
+    if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
+    if (whence<0 || whence>2) { pthread_mutex_unlock(&lock); return -EINVAL; }
     if (f->dir) {
-        /* Directory offsets are entry indices for getdirentries. */
-        if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
-        return -EINVAL;
+        /* Directory offsets are entry indices for getdirentries; serialize
+         * the cursor with getdents and close under the table lock. */
+        int64_t result=-EINVAL;
+        if (whence==0 && offset>=0) { f->position=(size_t)offset; result=offset; }
+        pthread_mutex_unlock(&lock);
+        return result;
     }
-    int64_t r=host_lseek(f->host,offset,whence);
-    trace_io(whence==0 ? "lseek_set" : whence==1 ? "lseek_cur" : "lseek_end",fd,NULL,0,offset,r<0 ? -errno : r);
-    return r<0 ? -errno : r;
+    const int h=f->host;
+    ++f->active_io;
+    pthread_mutex_unlock(&lock);
+    int64_t r=host_lseek(h,offset,whence);
+    if (r<0) r=-(errno ? errno : EIO);
+    trace_io(whence==0 ? "lseek_set" : whence==1 ? "lseek_cur" : "lseek_end",fd,NULL,0,offset,r);
+    finish_file_io(f,0);
+    return r;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
-    int h=host_fd(fd);
-    HostStat s;
-#ifdef _WIN32
-    if (h<0) { /* directory: a listing only, stat the path it was opened with */
-        File *f=get(fd); char path[1024];
-        if (!f || !f->dir) return -EBADF;
-        if (!out) return -EFAULT;
-        if (translate(f->path,path,sizeof(path)) || host_stat(path,&s)) return -EBADF;
-        convert_stat(&s,out); return 0;
+    File *pin=NULL;
+    int h=-1;
+    if (fd>=0 && fd<3) h=fd;
+    else {
+        pthread_mutex_lock(&lock);
+        pin=get(fd);
+        if (pin) { ++pin->active_io; h=pin->host; }
+        pthread_mutex_unlock(&lock);
     }
-#else
-    if (h<0) return -EBADF;
+    HostStat s;
+    int64_t result=-EBADF;
+    if (h>=0) {
+        if (!out) result=-EFAULT;
+        else if (host_fstat(h,&s)) result=-(errno ? errno : EIO);
+        else { convert_stat(&s,out); result=0; }
+    }
+#ifdef _WIN32
+    else if (pin && pin->dir) {
+        /* Windows directories are listings only. Keep the descriptor/mount
+         * pinned while resolving and querying the path outside the lock. */
+        char path[1024];
+        if (!out) result=-EFAULT;
+        else if (!translate(pin->path,path,sizeof(path)) && !host_stat(path,&s)) {
+            convert_stat(&s,out); result=0;
+        }
+    }
 #endif
-    if (!out) return -EFAULT;
-    if (host_fstat(h,&s)) return -errno;
-    convert_stat(&s,out); return 0;
+    finish_file_io(pin,0);
+    return result;
 }
 static int64_t stat_path(const char *guest,GuestStat *out,int writing) {
     char path[1024]; HostStat s; uint64_t lease;
@@ -822,15 +846,15 @@ static int64_t do_rename(const char *from,const char *to) {
     return r;
 }
 static int64_t do_ftruncate(int fd,int64_t length) {
-    File *transaction;
-    int h=begin_file_io(fd,1,&transaction);
+    File *pin;
+    int h=begin_file_io(fd,1,&pin);
     if (h<0) return -EBADF;
 #ifdef _WIN32
     int e=_chsize_s(h,length);
 #else
     int e=ftruncate(h,length) ? (errno ? errno : EIO) : 0;
 #endif
-    finish_file_io(transaction,e);
+    finish_file_io(pin,e);
     return -e;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
@@ -851,11 +875,11 @@ static int64_t do_truncate(const char *guest,int64_t length) {
     return r;
 }
 static int64_t do_fsync(int fd) {
-    File *transaction;
-    int h=begin_file_io(fd,0,&transaction);
+    File *pin;
+    int h=begin_file_io(fd,0,&pin);
     if (h<0) return -EBADF;
     int e=fsync(h) ? (errno ? errno : EIO) : 0;
-    finish_file_io(transaction,e);
+    finish_file_io(pin,e);
     return -e;
 }
 static int flush_guest_files(void) {

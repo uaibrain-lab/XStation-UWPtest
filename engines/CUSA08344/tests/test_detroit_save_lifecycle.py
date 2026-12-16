@@ -7,7 +7,7 @@ import tempfile
 
 src = Path(__file__).resolve().parents[1] / "src"
 # Keep real mount/path/open/close code, omit Windows-specific trailing adapters.
-file_code = (src / "runtime_file.c").read_text().split("static int host_fd(int fd)", 1)[0]
+file_code = (src / "runtime_file.c").read_text().split("static int begin_file_io(", 1)[0]
 file_code += """
 int runtime_file_translate(const char *guest, char *out, size_t size) {
     return translate(guest, out, size);
