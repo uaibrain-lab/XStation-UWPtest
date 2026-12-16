@@ -2,7 +2,7 @@ name: Detroit runtime build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, detroit/integrated-test]
     paths:
       - 'engines/CUSA08344/**'
       - 'build/build-runtimes.ps1'
@@ -103,7 +103,7 @@ jobs:
       - name: Detroit Wave64 split-word mask provenance
         run: python3 engines/CUSA08344/tests/test_detroit_mask_words.py
   runtime:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/detroit/integrated-test'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
