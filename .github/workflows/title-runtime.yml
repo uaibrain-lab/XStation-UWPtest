@@ -1,0 +1,104 @@
+name: Title runtime build
+# Compile check for one title's runtime DLL (Windows CLANG64). A green build is not evidence
+# that the game runs on the console.
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Title engine to build
+        required: true
+        type: choice
+        options: [CUSA07408, CUSA00552, CUSA02343, CUSA00900]
+  push:
+    branches: ['titles/**']
+    paths:
+      - 'engines/CUSA07408/**'
+      - 'engines/CUSA00552/**'
+      - 'build/build-runtimes.ps1'
+      - '.github/workflows/title-runtime.yml'
+permissions:
+  contents: read
+concurrency:
+  group: title-runtime-${{ github.ref }}-${{ inputs.title || 'push' }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        title: ${{ fromJSON(inputs.title && format('["{0}"]', inputs.title) || '["CUSA07408","CUSA00552"]') }}
+    timeout-minutes: 90
+    steps:
+      - name: Enable long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          path: x
+          persist-credentials: false
+      - name: Install CLANG64 toolchain
+        id: msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-vulkan-headers
+            mingw-w64-clang-x86_64-vulkan-loader
+            mingw-w64-clang-x86_64-glslang
+            mingw-w64-clang-x86_64-fmt
+            mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-robin-map
+            mingw-w64-clang-x86_64-vulkan-memory-allocator
+            mingw-w64-clang-x86_64-xxhash
+            mingw-w64-clang-x86_64-sdl3
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-zydis
+            mingw-w64-clang-x86_64-protobuf
+            mingw-w64-clang-x86_64-nlohmann-json
+            mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-miniupnpc
+      - name: Build ${{ matrix.title }} runtime
+        shell: pwsh
+        working-directory: x
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+          TITLE: ${{ matrix.title }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          if (-not (Test-Path "$env:MSYS_ROOT/clang64/bin/clang.exe")) {
+            throw "CLANG64 root not found: $env:MSYS_ROOT"
+          }
+          & .\build\build-runtimes.ps1 -MsysRoot $env:MSYS_ROOT -Titles $env:TITLE -Jobs 3 2>&1 | Tee-Object out/title-build.log
+          if (-not (Test-Path out/engines/$env:TITLE/tlou-uwp-runtime.dll)) {
+            throw 'Expected runtime DLL was not produced'
+          }
+          $dll = 'out/engines/$env:TITLE/tlou-uwp-runtime.dll'
+          Get-FileHash $dll -Algorithm SHA256 | Format-List | Out-File out/title-sha256.txt
+          & "$env:MSYS_ROOT/clang64/bin/llvm-readobj.exe" --file-headers --coff-imports --coff-exports $dll | Out-File out/title-pe.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PE inspection failed' }
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.title }}-build-evidence
+          path: |
+            x/out/title-*.log
+            x/out/title-*.txt
+            x/out/engines/${{ matrix.title }}/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload compiled runtime
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.title }}-runtime-x64
+          path: x/out/engines/$env:TITLE/tlou-uwp-runtime.dll
+          if-no-files-found: error
+          retention-days: 7
