@@ -94,7 +94,7 @@ Branch exclusiva: [detroit/runtime-compatibility](https://github.com/uaibrain-la
 | Ordem | Trabalho | Aceite / evidência |
 |---|---|---|
 | R1 (DET-005) | Corrigir perda de criação vazia e truncamento de arquivos de save em abertura transacional | **CPU aprovado:** `test_detroit_save_open.py` falhou antes (arquivo novo ausente) e passou depois. Commit [35621dcd](https://github.com/uaibrain-lab/XStation-UWPtest/commit/35621dcd40d080f51eb898b442e7edb4ef16f39a). Criação vazia exclusiva; truncamento efetivo no fechamento; atualização sem escrita não substitui arquivo; EEXIST/ENOENT; processo interrompido preserva checkpoint e remount limpa temporário. `test_detroit_savedata.py` e `test_detroit_save_metadata.py` também passaram localmente. CI focal aprovado: [49636815826](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49636815826) (3 testes). Windows/UWP e console pendentes. Escopo: aberturas de save graváveis. |
-| R2 (DET-005) | Corrigir estado de término/reinicialização e descarte seguro de mounts/sessões; validar metadados, modos e falhas de E/S | Testes do código real com falhas injetadas; sem perda do save anterior. Não presumir semântica PS4 sem referência. |
+| R2 (DET-005) | Corrigir estado de término/reinicialização e descarte seguro de mounts/sessões; validar metadados, modos e falhas de E/S | **R2a CPU/CI aprovado:** `sceSaveDataTerminate` retorna BUSY com mounts ativos, estado preservado, encerramento válido invalida sessão de memória sem alterar o save persistido. Teste do código real: montagem, reinicialização, exaustão de mounts e concorrência. Ainda pendentes modos somente leitura, descritores abertos durante unmount, corte de energia e console. |
 | R3 (DET-019) | Gerar `imports-report.json` no fluxo de link/carregamento, discriminando resolvidos, stubs explícitos e não resolvidos | Fixture sintética com as três categorias, determinismo, imports ausentes não tratados como sucesso; relatório real requer dump autorizado do usuário. |
 | R4 (DET-012/016) | Identificar as APIs de vídeo realmente importadas/chamadas; corrigir contrato de envio/recepção/flush se aplicável | Teste de mídia real ou sintético reproduzível, sem perda por backpressure ou reordenação; sem alegar FPS ou A/V real até medir. |
 | R5 (DET-005/006/011) | Corrigir falhas independentes nos serviços PS4, áudio, QTE e ciclo de vida que provas locais identifiquem | Regressão funcional red→green por defeito; hardware para validar som, controle e suspend/resume. |
@@ -102,7 +102,31 @@ Branch exclusiva: [detroit/runtime-compatibility](https://github.com/uaibrain-la
 
 **Matriz de evidência desta frente**: R1 CPU/host Linux aprovado; CI independente aprovado no commit 35621dcd; lavapipe, DXIL offline e WARP não aplicáveis ao defeito de filesystem; Series S pendente. Não equivale a compatibilidade integral de SaveData.
 
-**Placar desta frente** (início 30, sem sequência anterior): R1 +1 por avanço funcional comprovado = **31**; 1 acerto consecutivo, 0 erros consecutivos. Rodada sem avanço ou mera auditoria: -3; terceiro erro consecutivo: -10 no lugar da penalidade normal; terceiro acerto consecutivo: +6 no lugar do ponto normal; zerar a sequência oposta a cada resultado; a cada terceiro resultado consecutivo, aplicar o valor especial e reiniciar o contador desse grupo. Registrar commit, teste falhando antes/passando depois e limites; não pontuar novamente evidência antiga nem atualização de documentos. Ao chegar a zero, pausar somente esta automação.
+**Placar desta frente**: início 30; R1 +1 = 31. Saldo vigente após reconciliação e R2a: **13**; 1 acerto consecutivo, 0 erros consecutivos. Ver registro de rodadas abaixo. Rodada sem avanço ou mera auditoria: -3; terceiro erro consecutivo: -10 no lugar da penalidade normal; terceiro acerto consecutivo: +6 no lugar do ponto normal; zerar a sequência oposta a cada resultado; a cada terceiro resultado consecutivo, aplicar o valor especial e reiniciar o contador desse grupo. Registrar commit, teste falhando antes/passando depois e limites; não pontuar novamente evidência antiga nem atualização de documentos. Ao chegar a zero, pausar somente esta automação.
+
+
+### Registro de rodadas independentes
+
+**2026-12-15, 22:16 BRT — R2a (DET-005), avanço funcional comprovado.** Commit [71ae077](https://github.com/uaibrain-lab/XStation-UWPtest/commit/71ae077dfd258eaa5ebd7d08f8e6395860c828f0) na branch exclusiva; CI focal [49691219800](https://github.com/uaibrain-lab/XStation-UWPtest/actions/runs/49691219800), concluído com sucesso (quatro testes). Antes da edição, HEAD 3c0e28e, comparação com sete branches detroit gráficas: nenhuma sobreposição nos três arquivos funcionais. Claude também atualizou o roadmap em lds-float-minmax; esta rodada altera somente a seção da frente independente, preservando seu trabalho na branch respectiva. Sem merge.
+
+- Defeito: antes, terminar SaveData retornava sucesso com mounts ativos e desativava os serviços necessários para desmontá-los. Nova sessão ainda podia acessar o blob de memória anterior. Agora o término ocupado retorna `0x809F0003` (BUSY), conforme a referência moderna (firmware >= 4.00) do [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/cf3bb346bf9d73471e7bb64a8bcafd52f36c3685/src/core/libraries/save_data/savedata.cpp); [código de erro](https://github.com/shadps4-emu/shadPS4/blob/cf3bb346bf9d73471e7bb64a8bcafd52f36c3685/src/core/libraries/save_data/savedata_error.h). A inicialização/término usam o mesmo mutex das operações; pré-check atômico e rechecagem sob o mutex. Término bem-sucedido invalida exclusivamente o estado local da SaveDataMemory; o reset de sessão é política conservadora deste runtime, não comportamento firmware comprovado.
+- Regressão `test_detroit_save_lifecycle.py` compila runtime_savedata.c inteiro e as rotinas de produção de montagem/tradução de runtime_file.c. Antes: falha na asserção de BUSY com dois mounts. Depois: BUSY preserva mounts, desmontagem real, terminação sem mounts, leituras/escritas antigas rejeitadas após reinicialização até novo setup, bytes do checkpoint intactos, exaustão real da tabela de mounts sem slot fantasma, chamada de leitura atrasada deterministicamente rejeitada após término e 64 disputas mount/terminate. Os três testes focais anteriores também passaram localmente e no CI.
+- Evidência: CPU/Linux e CI aprovado; DXIL/lavapipe/WARP não aplicáveis a SaveData; Windows/UWP e Series S pendentes. Não prova semântica de firmware integral, atomicidade de operações multipartes, unmount com descritores em uso nem suspend/resume do console. Não foram usados jogos/ficheiros proprietários.
+- Próximo: R3 relatório de imports com fixture sintética e categorias verificáveis; manter R2b (read-only, handles de arquivos vivos no unmount, falhas durante gravação de múltiplos componentes) no backlog independente.
+
+#### Reconciliação do placar
+
+O HEAD não se alterou de 3c0e28e até a rodada R2a. O histórico desta tarefa retornou quatro rodadas anteriores como `no_update` sem resultado ou novo commit; não há evidência de correção funcional nessas rodadas. Pela regra de rodada sem entrega, contabilizadas uma única vez abaixo (não se presume a causa da ausência).
+
+| Data e hora BRT | Resultado | Saldo anterior | Delta | Saldo após | Sequência após (acertos/erros) |
+|---|---|---:|---:|---:|---|
+| 2026-12-15 18:14 | Sem entrega registrada | 31 | -3 | 28 | 0/1 |
+| 2026-12-15 19:12 | Sem entrega registrada | 28 | -3 | 25 | 0/2 |
+| 2026-12-15 20:18 | Sem entrega registrada (3º erro) | 25 | -10 | 15 | 0/0 |
+| 2026-12-15 21:17 | Sem entrega registrada | 15 | -3 | 12 | 0/1 |
+| 2026-12-15 22:16 | R2a: 71ae077; regressão red→green, 4 testes CI | 12 | +1 | **13** | 1/0 |
+
+**Saldo vigente: 13 pontos; 1 acerto consecutivo, 0 erros consecutivos.** R1 não recontado; registro e CI do mesmo SHA não recebem pontos adicionais.
 
 ## Matriz de validação e coleta
 
