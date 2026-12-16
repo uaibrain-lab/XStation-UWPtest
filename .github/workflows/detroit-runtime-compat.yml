@@ -10,9 +10,11 @@ on:
       - 'engines/CUSA08344/src/runtime_import_report.h'
       - 'engines/CUSA08344/src/runtime_detroit.c'
       - 'engines/CUSA08344/src/runtime_services.c'
+      - 'engines/CUSA08344/src/runtime_pad.c'
       - 'engines/CUSA08344/src/runtime_text_input.h'
       - 'engines/CUSA08344/tests/test_detroit_import_report.py'
       - 'engines/CUSA08344/tests/test_detroit_audio3d_lifecycle.py'
+      - 'engines/CUSA08344/tests/test_detroit_pad_lifecycle.py'
       - 'engines/CUSA08344/tests/test_detroit_save*.py'
       - '.github/workflows/detroit-runtime-compat.yml'
   workflow_dispatch:
@@ -52,3 +54,5 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_audio3d_lifecycle.py
       - name: Import relocation provenance report
         run: python3 engines/CUSA08344/tests/test_detroit_import_report.py
+      - name: Pad handle lifecycle and close races
+        run: python3 engines/CUSA08344/tests/test_detroit_pad_lifecycle.py
