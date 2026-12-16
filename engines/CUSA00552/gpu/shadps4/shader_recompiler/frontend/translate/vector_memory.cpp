@@ -91,6 +91,12 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC(AtomicOp::Swap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP:
         return BUFFER_ATOMIC(AtomicOp::CmpSwap, inst);
+    case Opcode::BUFFER_ATOMIC_SUB:
+        return BUFFER_ATOMIC(AtomicOp::Sub, inst);
+    // bbport: only ADD_X2 among the new X2 forms; this tree's IR has no 64-bit Sub/And/Or/Xor/
+    // CmpSwap buffer atomics (Detroit does), so those stay rejected until it gains them.
+    case Opcode::BUFFER_ATOMIC_ADD_X2:
+        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Add, inst);
     case Opcode::BUFFER_ATOMIC_SMIN:
         return BUFFER_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::BUFFER_ATOMIC_SMIN_X2:
@@ -389,8 +395,17 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Swap:
             return ir.BufferAtomicSwap(handle, address, vdata_val, buffer_info);
         case AtomicOp::CmpSwap: {
-            const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
-            return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
+            // GCN CMPSWAP: vdata holds the new value, the compare value follows it.
+            // The X2 form uses vdata[0..1] as new and vdata[2..3] as compare.
+            if constexpr (std::is_same_v<T, IR::U64>) {
+                const IR::Value cmp_val = ir.PackUint2x32(
+                    ir.CompositeConstruct(ir.GetVectorReg<Shader::IR::U32>(vdata + 2),
+                                          ir.GetVectorReg<Shader::IR::U32>(vdata + 3)));
+                return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
+            } else {
+                const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
+                return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
+            }
         }
         case AtomicOp::FCmpSwap: {
             const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
@@ -398,6 +413,8 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
         case AtomicOp::Add:
             return ir.BufferAtomicIAdd(handle, address, vdata_val, buffer_info);
+        case AtomicOp::Sub:
+            return ir.BufferAtomicISub(handle, address, vdata_val, buffer_info);
         case AtomicOp::Smin:
             return ir.BufferAtomicIMin(handle, address, vdata_val, true, buffer_info);
         case AtomicOp::Umin:
@@ -427,7 +444,10 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
 
     if (mubuf.glc) {
         if constexpr (std::is_same_v<T, IR::U64>) {
-            UNREACHABLE();
+            // The pre-op 64-bit value is returned in vdata[0..1] (low word first).
+            const IR::Value words = ir.UnpackUint2x32(IR::U64{original_val});
+            ir.SetVectorReg(vdata, IR::U32{ir.CompositeExtract(words, 0)});
+            ir.SetVectorReg(vdata + 1, IR::U32{ir.CompositeExtract(words, 1)});
         } else {
             ir.SetVectorReg(vdata, T{original_val});
         }

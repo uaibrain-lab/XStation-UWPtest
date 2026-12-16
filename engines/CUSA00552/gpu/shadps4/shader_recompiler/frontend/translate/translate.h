@@ -334,6 +334,7 @@ public:
     void DS_SWIZZLE_B32(const GcnInst& inst);
     void DS_APPEND(const GcnInst& inst);
     void DS_CONSUME(const GcnInst& inst);
+    void DS_OP_F32_MINMAX(const GcnInst& inst, bool is_max, bool rtn);
     void DS_CMPST(int bit_size, bool rtn, const GcnInst& inst);
 
     // Buffer Memory

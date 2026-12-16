@@ -44,6 +44,14 @@ jobs:
         run: CXX=g++-14 bash tests/titles/test_upstream_opcodes.sh CUSA07408
       - name: Upstream opcode backports (TLOU)
         run: CXX=g++-14 bash tests/titles/test_upstream_opcodes.sh CUSA00552
+      - name: MUBUF atomics (GoW)
+        run: CXX=g++-14 bash tests/titles/test_buffer_atomic.sh CUSA07408
+      - name: MUBUF atomics (TLOU)
+        run: CXX=g++-14 bash tests/titles/test_buffer_atomic.sh CUSA00552
+      - name: LDS float min/max (GoW)
+        run: CXX=g++-14 bash tests/titles/test_lds_float_minmax.sh CUSA07408
+      - name: LDS float min/max (TLOU)
+        run: CXX=g++-14 bash tests/titles/test_lds_float_minmax.sh CUSA00552
   runtime:
     runs-on: windows-2022
     strategy:
