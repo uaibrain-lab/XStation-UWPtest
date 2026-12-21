@@ -25,6 +25,9 @@ shim = (root / 'build/xbox-sdl3/xbox_missing_imports.c').read_text()
 for n in ('CreateIconFromResourceEx', 'GetRawInputBuffer'):
     assert f'void *__imp_{n} = (void *)xs_{n};' in shim, n
 assert 'UINT WINAPI ImmGetIMEFileNameA(HKL layout, LPSTR name, UINT length) {' in shim and '#include <imm.h>' not in shim
+# Dozen's instance needs the DXIL validator; the shipped one is the release detroit-dxil.yml validates with.
+assert "DXC_TAG: v1.8.2502" in wf and "Copy-Item out/dxc/dxil.dll (Join-Path $stage 'dxil.dll')" in wf
+assert 'DXC_TAG: v1.8.2502' in (root / '.github/workflows/detroit-dxil.yml').read_text()
 # The download holds only the files that are installed.
 assert 'name: detroit-uwp-package\n          path: x/out/install/' in wf
 print('PASS: Detroit package pins, SDL3 for Xbox, system import check, install-only download')

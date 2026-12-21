@@ -92,6 +92,29 @@ jobs:
         with:
           name: dozen
           path: x/out/mesa/CUSA08344
+      # 2026-12-21: Dozen's vkCreateInstance needs the DXIL validator (dxil.dll); without it it returns
+      # VK_ERROR_INITIALIZATION_FAILED, which the loader reports as "no drivers" (console, 0.1.19.0). The same
+      # DXC release as detroit-dxil.yml, so the validator that passed Detroit's shaders offline is the one shipped.
+      - name: Fetch Microsoft DXC (dxil.dll)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DXC_TAG: v1.8.2502
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-win'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download $env:DXC_TAG -R microsoft/DirectXShaderCompiler -p 'dxc_2*.zip' -D $dir
+          if ($LASTEXITCODE -ne 0) { throw 'DXC download failed' }
+          $zip = Get-ChildItem $dir -Filter 'dxc_2*.zip' | Select-Object -First 1
+          Get-FileHash $zip.FullName -Algorithm SHA256 | Format-List | Out-String | Write-Output
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $dir 'x') -Force
+          $dll = Get-ChildItem (Join-Path $dir 'x') -Recurse -Filter dxil.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $dll) { throw 'dxil.dll (x64) not in the DXC release' }
+          New-Item -ItemType Directory -Force x/out/dxc | Out-Null
+          Copy-Item $dll.FullName x/out/dxc/dxil.dll
+          Get-ChildItem (Join-Path $dir 'x') -Recurse -Include 'LICENSE*' | Select-Object -First 3 | ForEach-Object { Copy-Item $_.FullName (Join-Path 'x/out/dxc' ('DXC-' + $_.Name)) }
+          Get-ChildItem x/out/dxc | Format-Table Name,Length | Out-String | Write-Output
       - name: Build runtime, stage and package
         working-directory: x
         shell: pwsh
@@ -105,6 +128,9 @@ jobs:
           & .\build\stage-runtimes.ps1 -MsysRoot $env:MSYS_ROOT -Titles CUSA08344 -StageDirectory $stage
           & .\build\build-sdl3-xbox.ps1 -MsysRoot $env:MSYS_ROOT -OutDirectory $stage 2>&1 | Tee-Object out/package-sdl3.log
           if ($LASTEXITCODE -ne 0) { throw 'SDL3 for Xbox failed' }
+          Copy-Item out/dxc/dxil.dll (Join-Path $stage 'dxil.dll')
+          New-Item -ItemType Directory -Force (Join-Path $stage 'licenses/dxc') | Out-Null
+          Get-ChildItem out/dxc -Filter 'DXC-*' | ForEach-Object { Copy-Item $_.FullName (Join-Path $stage 'licenses/dxc') }
           & .\build\xbox-system-imports.ps1 -MsysRoot $env:MSYS_ROOT -StageDirectory $stage 2>&1 | Tee-Object out/package-system-imports.log
           if ($LASTEXITCODE -ne 0) { throw 'System import inventory failed' }
           foreach ($dll in 'tlou-uwp-runtime.dll','vulkan_dzn.dll') {
@@ -141,7 +167,7 @@ jobs:
           $names = $zip.Entries | ForEach-Object FullName
           $zip.Dispose()
           $names | Set-Content out/package-contents.txt
-          foreach ($need in 'Engines/CUSA08344/tlou-uwp-runtime.dll','Engines/CUSA08344/vulkan_dzn.dll','XStation.exe','AppxManifest.xml','AppxSignature.p7x','system-imports.txt','MSIMG32.dll','gdiplus.dll') {
+          foreach ($need in 'Engines/CUSA08344/tlou-uwp-runtime.dll','Engines/CUSA08344/vulkan_dzn.dll','XStation.exe','AppxManifest.xml','AppxSignature.p7x','system-imports.txt','MSIMG32.dll','gdiplus.dll','dxil.dll') {
             if ($names -notcontains $need) { throw "Package lacks $need" }
           }
           $sig = Get-AuthenticodeSignature $msix.FullName
