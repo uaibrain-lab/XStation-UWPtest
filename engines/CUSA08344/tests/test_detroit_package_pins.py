@@ -22,8 +22,9 @@ assert wf.index('stage-runtimes.ps1 -MsysRoot') < wf.index('build-sdl3-xbox.ps1'
 sdl = (root / 'build/build-sdl3-xbox.ps1').read_text()
 assert "foreach ($name in 'CreateIconFromResourceEx','GetRawInputBuffer','ImmGetIMEFileNameA')" in sdl and 'lacks exports of the MSYS2 one' in sdl
 shim = (root / 'build/xbox-sdl3/xbox_missing_imports.c').read_text()
-for n in ('CreateIconFromResourceEx', 'GetRawInputBuffer', 'ImmGetIMEFileNameA'):
+for n in ('CreateIconFromResourceEx', 'GetRawInputBuffer'):
     assert f'void *__imp_{n} = (void *)xs_{n};' in shim, n
+assert 'UINT WINAPI ImmGetIMEFileNameA(HKL layout, LPSTR name, UINT length) {' in shim and '#include <imm.h>' not in shim
 # The download holds only the files that are installed.
 assert 'name: detroit-uwp-package\n          path: x/out/install/' in wf
 print('PASS: Detroit package pins, SDL3 for Xbox, system import check, install-only download')
