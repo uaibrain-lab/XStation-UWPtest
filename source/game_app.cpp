@@ -55,6 +55,8 @@
 #include <mutex>
 
 #include <string>
+#include <string_view>
+#include <cwctype>
 
 #include <thread>
 #include <cstring>
@@ -108,6 +110,8 @@ std::wstring localPath;
 std::wstring titleId, enginePath, gameFolder;
 #ifdef XSTATION_DETROIT_STANDALONE
 bool detroitNeedsPrepare=false; // gameFolder has GameData but no GameBoot\boot-linked.bin yet
+bool detroitFlatLayout=false;    // the game's files sit in gameFolder itself (eboot.bin at its top), not in GameData
+std::wstring detroitScanReport;  // what the USB scan saw, shown when no game is found
 
 // 2026-12-21: save copies between the console and the game's USB folder. The engine keeps saves in
 // LocalState\Titles\CUSA08344\tlou-bb194-user\savedata (runtime_savedata.c layout); LocalState goes away
@@ -195,6 +199,27 @@ bool Replace(const std::wstring& from,const std::wstring& dest,const std::wstrin
         RemoveTree(staging); return false;
     }
     if(keep.empty()) RemoveTree(old);
+    return true;
+}
+// A folder as PC extractors leave it (eboot.bin, sce_sys, ... at its top) becomes <folder>\GameData\...: every
+// top-level entry is moved (a rename on the same drive: nothing is copied, rewritten or deleted), eboot.bin
+// last, so an interrupted run is still "flat" and the next one moves the rest.
+bool OrganizeFlat(const std::wstring& folder,uint64_t& moved,std::wstring& error) {
+    const std::wstring data=folder+L"\\GameData";
+    if(!CreateDirectoryFromAppW(data.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) { error=L"could not create "+data+L" (error "+std::to_wstring(GetLastError())+L")"; return false; }
+    std::vector<std::wstring> names;
+    ForEach(folder,[&](const WIN32_FIND_DATAW& d){
+        for(const wchar_t* keep:{L"GameData",L"GameBoot",L"SaveBackup",L"SaveBackup.new",L"SaveBackup.old",L"shader-packs",L"dzn_icd.x86_64.json"})
+            if(!_wcsicmp(d.cFileName,keep)) return;
+        if(!_wcsicmp(d.cFileName,L"eboot.bin")) return;
+        names.push_back(d.cFileName);
+    });
+    names.push_back(L"eboot.bin");
+    for(const auto& name:names) {
+        const std::wstring from=folder+L"\\"+name,to=data+L"\\"+name;
+        if(!MoveFileFromAppW(from.c_str(),to.c_str())) { error=name+L" (error "+std::to_wstring(GetLastError())+L")"; return false; }
+        ++moved;
+    }
     return true;
 }
 } // namespace DetroitSaves
@@ -727,15 +752,23 @@ struct App : ApplicationT<App> {
         const std::wstring folder=gameFolder;
         const std::wstring engineDir=std::wstring(Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str())+L"\\"+enginePath;
         auto dispatcher=status.Dispatcher();
-        std::thread([this,folder,engineDir,dispatcher]{
+        const bool flat=detroitFlatLayout;
+        std::thread([this,folder,engineDir,dispatcher,flat]{
             std::wstring error; std::string detail; bool ok=false;
-            try { ok=GamePrepare(L"CUSA08344",folder,engineDir,error,detail); }
+            if (flat) {
+                uint64_t moved=0;
+                ok=DetroitSaves::OrganizeFlat(folder,moved,error);
+                Log("detroit_organize_flat ok="+std::string(ok?"1":"0")+"; moved="+std::to_string(moved)+"; folder="+to_string(folder)+"; error="+to_string(error));
+                if (!ok) error=L"não foi possível mover os arquivos para GameData: "+error;
+            }
+            if (!flat || ok) try { ok=GamePrepare(L"CUSA08344",folder,engineDir,error,detail); }
             catch (const std::exception& e) { error=L"Preparation failed: "+std::wstring(to_hstring(e.what()).c_str()); }
             catch (...) { error=L"Preparation failed."; }
             Log("detroit_prepare ok="+std::string(ok?"1":"0")+"; folder="+to_string(folder)+"; error="+to_string(error)+"; detail="+detail);
             dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,[this,ok,error]{
                 preparing=false;
-                if (ok) { detroitNeedsPrepare=false; status.Text(L"Jogo preparado. Aperte Jogar."); }
+                if (ok) { detroitNeedsPrepare=false; detroitFlatLayout=false; status.Text(L"Jogo preparado. Aperte Jogar."); }
+                else if (detroitFlatLayout && GetFileAttributesW((gameFolder+L"\\GameData\\eboot.bin").c_str())!=INVALID_FILE_ATTRIBUTES) detroitFlatLayout=false;
                 else { status.Text((L"Não foi possível preparar: "+error).c_str()); prepareButton.IsEnabled(true); }
                 RefreshLauncher();
             });
@@ -789,8 +822,9 @@ struct App : ApplicationT<App> {
         if(ready) { gameLine.Text(L"\u25CF  Pronto para jogar"); gameLine.Foreground(Brush(255,96,214,140)); }
         else if(detroitNeedsPrepare) { gameLine.Text(L"\u25CF  Precisa ser preparado (só uma vez)"); gameLine.Foreground(Brush(255,245,190,80)); }
         else { gameLine.Text(L"\u25CF  Jogo não encontrado"); gameLine.Foreground(Brush(255,240,100,100)); }
-        if(ready||detroitNeedsPrepare) gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder).c_str());
-        else gameDetail.Text(L"Coloque a pasta convertida no pendrive como XStation\\CUSA08344 (ou CUSA08344) na raiz, ou em LocalState\\Games\\CUSA08344, e abra o app de novo.");
+        if(ready||detroitNeedsPrepare) gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder+
+            (detroitFlatLayout?L"\nAo preparar, os arquivos do jogo são movidos para a subpasta GameData (nada é apagado).":L"")).c_str());
+        else gameDetail.Text((L"Coloque a pasta do jogo convertido no pendrive (por exemplo XStation\\CUSA08344 ou CUSA08344 na raiz) e abra o app de novo.\n"+detroitScanReport).c_str());
         if(prepareButton) {
             prepareButton.Visibility(!ready&&detroitNeedsPrepare ? Visibility::Visible : Visibility::Collapsed);
             prepareButton.IsEnabled(!busy && phase!=3);
@@ -1778,31 +1812,71 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             }
         }
 #ifdef XSTATION_DETROIT_STANDALONE
-        // 2026-12-21: no mount and no prepared game in LocalState: use a Detroit folder on a USB drive,
-        // <drive>\XStation\CUSA08344 (where the dashboard converts a PKG) or <drive>\CUSA08344. A prepared one
-        // (GameBoot\boot-linked.bin) wins; else a converted one (GameData\eboot.bin) is offered for preparing.
+        // 2026-12-21: no mount and no prepared game in LocalState: look for Detroit on the USB drives. Every drive
+        // (KnownFolders::RemovableDevices, and letters E: to Z: in case a drive is not listed there) is searched at
+        // its root and one folder down (e.g. <drive>\XStation\CUSA08344, <drive>\Jogos\Detroit): a folder is taken
+        // when its name has CUSA08344 or its param.sfo does. Layouts: prepared (GameBoot\boot-linked.bin) >
+        // converted (GameData\eboot.bin) > flat (eboot.bin at the folder's top, as PC extractors leave it; its
+        // files are moved into GameData when preparing). Only the FromApp calls work on USB drives.
         const std::wstring localGame=root+L"\\Games\\CUSA08344";
-        const auto isPrepared=[&](const std::wstring& folder){ return GetFileAttributesW((folder+L"\\"+bootName+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES; };
-        const auto hasGameData=[&](const std::wstring& folder){ return GetFileAttributesW((folder+L"\\GameData\\eboot.bin").c_str())!=INVALID_FILE_ATTRIBUTES; };
+        const auto exists=[](const std::wstring& path){ WIN32_FILE_ATTRIBUTE_DATA a{}; return GetFileAttributesExFromAppW(path.c_str(),GetFileExInfoStandard,&a)!=0; };
+        const auto isPrepared=[&](const std::wstring& folder){ return exists(folder+L"\\"+bootName+L"\\boot-linked.bin"); };
+        const auto hasGameData=[&](const std::wstring& folder){ return exists(folder+L"\\GameData\\eboot.bin"); };
+        const auto isFlat=[&](const std::wstring& folder){ return exists(folder+L"\\eboot.bin"); };
+        const auto sfoIsDetroit=[](const std::wstring& path){
+            const HANDLE h=CreateFileFromAppW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(h==INVALID_HANDLE_VALUE) return false;
+            std::string bytes(65536,'\0'); DWORD n=0;
+            const BOOL ok=ReadFile(h,bytes.data(),DWORD(bytes.size()),&n,nullptr); CloseHandle(h);
+            return ok && std::string_view(bytes.data(),n).find("CUSA08344")!=std::string_view::npos;
+        };
+        const auto hasId=[](const std::wstring& name){ std::wstring upper=name; for(auto& c:upper) c=towupper(c); return upper.find(L"CUSA08344")!=std::wstring::npos; };
         if(!mountedGame && !isPrepared(localGame)){
-            std::wstring seen,converted;
+            std::vector<std::wstring> drives;
+            const auto addDrive=[&](std::wstring d){ while(!d.empty()&&d.back()==L'\\') d.pop_back(); if(d.empty()) return;
+                for(const auto& x:drives) if(!_wcsicmp(x.c_str(),d.c_str())) return; drives.push_back(d); };
             try{
-                const auto drives=Windows::Storage::KnownFolders::RemovableDevices().GetFoldersAsync().get();
-                for(const auto& drive:drives){
-                    std::wstring driveRoot=drive.Path().c_str();
-                    while(!driveRoot.empty()&&driveRoot.back()==L'\\') driveRoot.pop_back();
-                    if(driveRoot.empty()) continue;
-                    seen+=(seen.empty()?L"":L",")+driveRoot;
-                    for(const wchar_t* sub:{L"\\XStation\\CUSA08344",L"\\CUSA08344"}){
-                        const std::wstring folder=driveRoot+sub;
-                        if(isPrepared(folder)){ gameFolder=folder; mountedGame=true; break; }
-                        if(converted.empty() && hasGameData(folder)) converted=folder;
-                    }
-                    if(mountedGame) break;
-                }
+                for(const auto& drive:Windows::Storage::KnownFolders::RemovableDevices().GetFoldersAsync().get()) addDrive(drive.Path().c_str());
             }catch(const hresult_error& e){ Log("usb_game_scan_error="+std::to_string(e.code().value)); }
-            if(!mountedGame && !converted.empty() && !hasGameData(localGame)){ gameFolder=converted; mountedGame=true; detroitNeedsPrepare=true; }
-            Log("usb_game_scan drives="+to_string(seen)+"; found="+(mountedGame?to_string(gameFolder):std::string("none"))+"; needs_prepare="+(detroitNeedsPrepare?"1":"0"));
+            const size_t listed=drives.size();
+            for(wchar_t letter=L'E';letter<=L'Z';++letter){
+                const std::wstring d=std::wstring(1,letter)+L":";
+                bool any=false; DetroitSaves::ForEach(d,[&](const WIN32_FIND_DATAW&){ any=true; });
+                if(any) addDrive(d);
+            }
+            // 3 = prepared, 2 = converted, 1 = flat
+            std::wstring best; int bestKind=0; std::wstring report; unsigned looked=0;
+            for(const auto& drive:drives){
+                std::vector<std::wstring> folders{drive+L"\\XStation\\CUSA08344",drive+L"\\CUSA08344"};
+                std::wstring seenHere;
+                const auto visit=[&](const std::wstring& dir,int depth,auto&& self)->void{
+                    unsigned count=0;
+                    DetroitSaves::ForEach(dir,[&](const WIN32_FIND_DATAW& d){
+                        if(!(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || d.cFileName[0]==L'$' || !_wcsicmp(d.cFileName,L"System Volume Information") || ++count>128) return;
+                        const std::wstring path=dir+L"\\"+d.cFileName;
+                        if(depth==0 && seenHere.size()<200) seenHere+=(seenHere.empty()?L"":L", ")+std::wstring(d.cFileName);
+                        if(hasId(d.cFileName) || (isFlat(path)&&sfoIsDetroit(path+L"\\sce_sys\\param.sfo")) ||
+                           (hasGameData(path)&&sfoIsDetroit(path+L"\\GameData\\sce_sys\\param.sfo"))) folders.push_back(path);
+                        if(depth==0) self(path,1,self);
+                    });
+                };
+                visit(drive,0,visit);
+                for(const auto& folder:folders){
+                    ++looked;
+                    const int kind=isPrepared(folder)?3:hasGameData(folder)?2:isFlat(folder)?1:0;
+                    if(kind>bestKind){ bestKind=kind; best=folder; }
+                    else if(!kind && exists(folder)) report+=L"\n  "+folder+L": sem eboot.bin (nem em GameData)";
+                }
+                report=L"\n"+drive+L"\\ \u2014 pastas na raiz: "+(seenHere.empty()?L"(nenhuma)":seenHere)+report;
+            }
+            if(bestKind==3 || (bestKind && !hasGameData(localGame))){
+                gameFolder=best; mountedGame=true;
+                detroitNeedsPrepare=bestKind<3; detroitFlatLayout=bestKind==1;
+            }
+            detroitScanReport=drives.empty() ? L"Nenhum pendrive visível para o app. Use um pendrive formatado em exFAT ou NTFS (não formatado pelo Xbox para jogos) e abra o app de novo."
+                                             : L"Pendrives vistos:"+report;
+            Log("usb_game_scan drives="+std::to_string(drives.size())+" (listed "+std::to_string(listed)+"); folders_checked="+std::to_string(looked)+
+                "; found="+(mountedGame?to_string(gameFolder):std::string("none"))+"; kind="+std::to_string(bestKind)+"; report="+to_string(detroitScanReport));
         }
         if(!mountedGame){ gameFolder=localGame; detroitNeedsPrepare=!isPrepared(localGame)&&hasGameData(localGame); }
         // Keep driver metadata in LocalState, never modify the supplied game folder.

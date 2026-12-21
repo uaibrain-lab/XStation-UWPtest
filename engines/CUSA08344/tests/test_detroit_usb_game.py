@@ -13,12 +13,18 @@ assert 'if(!mountedGame && !isPrepared(localGame))' in block and 'hasGameData' i
 assert 'KnownFolders::RemovableDevices().GetFoldersAsync().get()' in block
 for sub in ('L"\\\\XStation\\\\CUSA08344"', 'L"\\\\CUSA08344"'):
     assert sub in block, sub
-assert 'mountedGame=true' in block and 'detroitNeedsPrepare=true' in block
+assert 'mountedGame=true' in block and 'detroitNeedsPrepare=bestKind<3; detroitFlatLayout=bestKind==1;' in block
+# Drives not listed by RemovableDevices are still tried; folders are recognised by name or by param.sfo.
+assert "for(wchar_t letter=L'E';letter<=L'Z';++letter)" in block
+assert 'hasId(d.cFileName)' in block and r'sfoIsDetroit(path+L"\\sce_sys\\param.sfo")' in block
+assert 'const int kind=isPrepared(folder)?3:hasGameData(folder)?2:isFlat(folder)?1:0;' in block
+assert 'detroitScanReport=' in block
 assert 'catch(const hresult_error& e)' in block and 'Log("usb_game_scan drives="' in block
 # Nothing is written to the drive and no PKG code is involved.
-for banned in ('CreateFile', 'ofstream', 'Pkg', 'pkg_', 'DeleteFile', 'MoveFile'):
+for banned in ('GENERIC_WRITE', 'CreateDirectory', 'ofstream', 'Pkg', 'pkg_', 'DeleteFile', 'MoveFile'):
     assert banned not in block, banned
-assert 'gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder).c_str());' in app
+assert 'gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder+' in app and '+detroitScanReport).c_str());' in app
+assert 'ok=DetroitSaves::OrganizeFlat(folder,moved,error);' in app
 # Preparation: the dashboard's verified routine, run on a worker thread from an explicit button.
 prep = app[app.index('    void PrepareGame() {'):]
 prep = prep[:prep.index('\n    }\n')]

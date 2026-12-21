@@ -10,6 +10,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <cwctype>
 namespace fs = std::filesystem;
 using BOOL = int; using DWORD = uint32_t; using WORD = uint16_t; using HANDLE = void*;
 #define FALSE 0
@@ -62,6 +63,7 @@ BOOL RemoveDirectoryFromAppW(const wchar_t* p) { std::error_code ec; return fs::
 BOOL SetFileAttributesFromAppW(const wchar_t*, DWORD) { return TRUE; }
 BOOL FileTimeToLocalFileTime(const FILETIME* a, FILETIME* b) { *b = *a; return TRUE; }
 BOOL FileTimeToSystemTime(const FILETIME*, SYSTEMTIME* s) { *s = {2026, 12, 1, 21, 9, 30, 0, 0}; return TRUE; }
+int _wcsicmp(const wchar_t* a, const wchar_t* b) { for (; *a && towlower(*a) == towlower(*b); ++a, ++b) {} return int(towlower(*a)) - int(towlower(*b)); }
 std::wstring localPath;
 #include "detroit_saves_extract.inc"
 
@@ -120,5 +122,17 @@ int main(int, char** argv) {
     fs::remove_all(base / "local"); fs::create_directories(base / "local/tlou-bb194-user");
     files = 0; assert(DetroitSaves::Replace(W(drive), W(saves), L"before-restore-3", files, error) && files == 3);
     assert(Get(saves / "1/CUSA08344.memory/memory.dat") == "mem");
-    std::puts("PASS: Detroit save copies (scan, backup, replace, full drive, restore keeps previous, failed swap, fresh install)");
+    // A flat PC extraction becomes <folder>\GameData; an interrupted run (eboot.bin not moved yet) resumes.
+    const fs::path flat = base / "usb/Detroit";
+    Put(flat / "eboot.bin", "elf"); Put(flat / "sce_sys/param.sfo", "CUSA08344"); Put(flat / "sce_module/libc.prx", "libc");
+    Put(flat / "SaveBackup/savedata/x", "keep");
+    moves = 0; fail_move_at = 1; uint64_t moved = 0; error.clear();
+    assert(!DetroitSaves::OrganizeFlat(W(flat), moved, error) && moved == 1);
+    fail_move_at = -1;
+    assert(fs::exists(flat / "eboot.bin"));
+    moved = 0; assert(DetroitSaves::OrganizeFlat(W(flat), moved, error));
+    assert(Get(flat / "GameData/eboot.bin") == "elf" && Get(flat / "GameData/sce_sys/param.sfo") == "CUSA08344");
+    assert(Get(flat / "GameData/sce_module/libc.prx") == "libc" && !fs::exists(flat / "eboot.bin"));
+    assert(Get(flat / "SaveBackup/savedata/x") == "keep" && !fs::exists(flat / "GameData/SaveBackup"));
+    std::puts("PASS: Detroit save copies (scan, backup, replace, full drive, restore keeps previous, failed swap, fresh install), flat folder organised into GameData");
 }
