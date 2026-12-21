@@ -69,6 +69,7 @@
 #include "usb_files.h"
 #ifdef XSTATION_DETROIT_STANDALONE
 #include "detroit_rumble.h"
+#include "game_prepare.h" // 2026-12-21: prepare a converted folder here (no PKG work, no keys)
 #endif
 #ifndef XSTATION_DETROIT_STANDALONE
 #include "dashboard.h"
@@ -104,6 +105,9 @@ std::atomic<DWORD> loadError{0};
 std::wstring localPath;
 // XStation: the game this process runs (empty in the dashboard).
 std::wstring titleId, enginePath, gameFolder;
+#ifdef XSTATION_DETROIT_STANDALONE
+bool detroitNeedsPrepare=false; // gameFolder has GameData but no GameBoot\boot-linked.bin yet
+#endif
 // XStation: Bloodborne's engine has its own entry points and folder names (1.09 layout).
 bool bbEngine=false;
 const wchar_t* BootFolderName() { return bbEngine ? L"GameBoot109" : L"GameBoot"; }
@@ -620,6 +624,32 @@ struct App : ApplicationT<App> {
     TextBlock status{nullptr}, memory{nullptr}, hud{nullptr};
 
     Button startButton{nullptr};
+#ifdef XSTATION_DETROIT_STANDALONE
+    Button prepareButton{nullptr};
+    std::atomic<bool> preparing{false};
+    // Same verified step as the dashboard: links eboot.bin with libc.prx/libSceFios2.prx from GameData, builds
+    // content.bin, accepts only the SHA-256 of Detroit 1.00, then writes GameBoot (boot-linked.bin last).
+    void PrepareGame() {
+        if (preparing.exchange(true)) return;
+        prepareButton.IsEnabled(false); startButton.IsEnabled(false);
+        status.Text(L"Preparing the game\u2026");
+        const std::wstring folder=gameFolder;
+        const std::wstring engineDir=std::wstring(Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str())+L"\\"+enginePath;
+        auto dispatcher=status.Dispatcher();
+        std::thread([this,folder,engineDir,dispatcher]{
+            std::wstring error; std::string detail; bool ok=false;
+            try { ok=GamePrepare(L"CUSA08344",folder,engineDir,error,detail); }
+            catch (const std::exception& e) { error=L"Preparation failed: "+std::wstring(to_hstring(e.what()).c_str()); }
+            catch (...) { error=L"Preparation failed."; }
+            Log("detroit_prepare ok="+std::string(ok?"1":"0")+"; folder="+to_string(folder)+"; error="+to_string(error)+"; detail="+detail);
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,[this,ok,error]{
+                preparing=false;
+                if (ok) { detroitNeedsPrepare=false; status.Text(L"Prepared. Press Start."); prepareButton.Visibility(Visibility::Collapsed); startButton.IsEnabled(phase!=3); }
+                else { status.Text((L"Not prepared: "+error).c_str()); prepareButton.IsEnabled(true); }
+            });
+        }).detach();
+    }
+#endif
 
     DispatcherTimer timer{nullptr};
 #ifdef XSTATION_DETROIT_STANDALONE
@@ -1123,12 +1153,19 @@ struct App : ApplicationT<App> {
         startButton.IsEnabled(available && phase!=3);
 
 #ifdef XSTATION_DETROIT_STANDALONE
-        if (available) text((L"Game: "+gameFolder).c_str(),16);
-        else text(L"No prepared Detroit found. Put the converted game folder on a USB drive as XStation\\CUSA08344 (or CUSA08344) at the drive's root, or in LocalState\\Games\\CUSA08344, and reopen the app.",16);
+        if (available || detroitNeedsPrepare) text((L"Game: "+gameFolder).c_str(),16);
+        if (!available && detroitNeedsPrepare) text(L"This converted game is not prepared yet. Press Prepare game (once, about a minute); it checks the files are Detroit 1.00 and writes GameBoot into the game folder.",16);
+        else if (!available) text(L"No Detroit found. Put the converted game folder on a USB drive as XStation\\CUSA08344 (or CUSA08344) at the drive's root, or in LocalState\\Games\\CUSA08344, and reopen the app.",16);
 #else
         if (!available) text(L"This game has no prepared image.",16);
 #endif
 
+        if (!available && detroitNeedsPrepare && phase!=3) {
+            prepareButton=Button(); prepareButton.Foreground(Media::SolidColorBrush(Windows::UI::Colors::White()));
+            prepareButton.Background(Media::SolidColorBrush(Windows::UI::Color{255,42,59,80})); prepareButton.Content(box_value(L"Prepare game"));
+            prepareButton.Click([this](const auto&,const auto&) { PrepareGame(); });
+            info.Children().Append(prepareButton);
+        }
         info.Children().Append(startButton);
 
         memory=text(L"Reading app memory…",16); root.Children().Append(info);
@@ -1470,11 +1507,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             }
         }
 #ifdef XSTATION_DETROIT_STANDALONE
-        // 2026-12-21: no mount and no game in LocalState: use a prepared Detroit folder on a USB drive,
-        // <drive>\XStation\CUSA08344 (where the dashboard converts a PKG) or <drive>\CUSA08344. Read-only;
-        // the first drive that has one wins and the start screen names it.
-        if(!mountedGame && GetFileAttributesW((root+L"\\Games\\CUSA08344\\"+bootName+L"\\boot-linked.bin").c_str())==INVALID_FILE_ATTRIBUTES){
-            std::wstring seen;
+        // 2026-12-21: no mount and no prepared game in LocalState: use a Detroit folder on a USB drive,
+        // <drive>\XStation\CUSA08344 (where the dashboard converts a PKG) or <drive>\CUSA08344. A prepared one
+        // (GameBoot\boot-linked.bin) wins; else a converted one (GameData\eboot.bin) is offered for preparing.
+        const std::wstring localGame=root+L"\\Games\\CUSA08344";
+        const auto isPrepared=[&](const std::wstring& folder){ return GetFileAttributesW((folder+L"\\"+bootName+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES; };
+        const auto hasGameData=[&](const std::wstring& folder){ return GetFileAttributesW((folder+L"\\GameData\\eboot.bin").c_str())!=INVALID_FILE_ATTRIBUTES; };
+        if(!mountedGame && !isPrepared(localGame)){
+            std::wstring seen,converted;
             try{
                 const auto drives=Windows::Storage::KnownFolders::RemovableDevices().GetFoldersAsync().get();
                 for(const auto& drive:drives){
@@ -1484,14 +1524,16 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
                     seen+=(seen.empty()?L"":L",")+driveRoot;
                     for(const wchar_t* sub:{L"\\XStation\\CUSA08344",L"\\CUSA08344"}){
                         const std::wstring folder=driveRoot+sub;
-                        if(GetFileAttributesW((folder+L"\\"+bootName+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES){ gameFolder=folder; mountedGame=true; break; }
+                        if(isPrepared(folder)){ gameFolder=folder; mountedGame=true; break; }
+                        if(converted.empty() && hasGameData(folder)) converted=folder;
                     }
                     if(mountedGame) break;
                 }
             }catch(const hresult_error& e){ Log("usb_game_scan_error="+std::to_string(e.code().value)); }
-            Log("usb_game_scan drives="+to_string(seen)+"; found="+(mountedGame?to_string(gameFolder):std::string("none")));
+            if(!mountedGame && !converted.empty() && !hasGameData(localGame)){ gameFolder=converted; mountedGame=true; detroitNeedsPrepare=true; }
+            Log("usb_game_scan drives="+to_string(seen)+"; found="+(mountedGame?to_string(gameFolder):std::string("none"))+"; needs_prepare="+(detroitNeedsPrepare?"1":"0"));
         }
-        if(!mountedGame) gameFolder=root+L"\\Games\\CUSA08344";
+        if(!mountedGame){ gameFolder=localGame; detroitNeedsPrepare=!isPrepared(localGame)&&hasGameData(localGame); }
         // Keep driver metadata in LocalState, never modify the supplied game folder.
         {
             std::string dll=to_string(installed+L"\\"+enginePath+L"\\vulkan_dzn.dll"),json;

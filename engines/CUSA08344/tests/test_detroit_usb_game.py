@@ -5,20 +5,31 @@ import sys
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[3]
 app = (root / 'source/game_app.cpp').read_text()
 manifest = (root / 'source/Detroit.appxmanifest').read_text()
-block = app[app.index('// 2026-12-21: no mount and no game in LocalState'):]
-block = block[:block.index('if(!mountedGame) gameFolder=root+L"\\\\Games\\\\CUSA08344";')]
+block = app[app.index('// 2026-12-21: no mount and no prepared game in LocalState'):]
+block = block[:block.index('if(!mountedGame){ gameFolder=localGame;')]
 # Only after mounts.txt and LocalState: an existing setup keeps winning.
-assert app.index('std::ifstream mounts(root+L"\\\\mounts.txt")') < app.index('// 2026-12-21: no mount and no game in LocalState')
-assert 'GetFileAttributesW((root+L"\\\\Games\\\\CUSA08344\\\\"+bootName' in block
+assert app.index('std::ifstream mounts(root+L"\\\\mounts.txt")') < app.index('// 2026-12-21: no mount and no prepared game in LocalState')
+assert 'if(!mountedGame && !isPrepared(localGame))' in block and 'hasGameData' in block
 assert 'KnownFolders::RemovableDevices().GetFoldersAsync().get()' in block
 for sub in ('L"\\\\XStation\\\\CUSA08344"', 'L"\\\\CUSA08344"'):
     assert sub in block, sub
-assert 'boot-linked.bin' in block and 'mountedGame=true' in block
+assert 'mountedGame=true' in block and 'detroitNeedsPrepare=true' in block
 assert 'catch(const hresult_error& e)' in block and 'Log("usb_game_scan drives="' in block
 # Nothing is written to the drive and no PKG code is involved.
 for banned in ('CreateFile', 'ofstream', 'Pkg', 'pkg_', 'DeleteFile', 'MoveFile'):
     assert banned not in block, banned
 assert 'text((L"Game: "+gameFolder).c_str(),16);' in app
+# Preparation: the dashboard's verified routine, run on a worker thread from an explicit button.
+prep = app[app.index('    void PrepareGame() {'):]
+prep = prep[:prep.index('\n    }\n')]
+assert 'GamePrepare(L"CUSA08344",folder,engineDir,error,detail)' in prep and 'std::thread(' in prep
+assert 'dispatcher.RunAsync(' in prep and 'preparing.exchange(true)' in prep
+assert 'prepareButton.Click([this](const auto&,const auto&) { PrepareGame(); });' in app
+cm = (root / 'source/CMakeLists.txt').read_text()
+standalone = cm[cm.index('if(XSTATION_DETROIT_STANDALONE)'):cm.index('else()')]
+assert 'game_prepare.cpp' in standalone and 'pkg_extract' not in standalone and 'pkg_keys' not in standalone
+# The Detroit 1.00 image hash the preparation must reproduce.
+assert '{L"CUSA08344", "23e1b2e1ceb22da730c23f7757872a01f7b8913f68aa386352fa7b7710346419"' in (root / 'source/game_prepare.cpp').read_text()
 assert '<uap:Capability Name="removableStorage" />' in manifest
 assert '<uap:FileType>.pkg</uap:FileType>' in manifest  # same USB access declaration as the dashboard
 print('PASS: standalone Detroit host USB game discovery')

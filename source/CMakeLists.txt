@@ -12,6 +12,8 @@ set(XSTATION_PKG_KEYS_DIR "" CACHE PATH "Local folder containing pkg_keys.h (not
 set(host_sources native_cache_bridge.cpp game_app.cpp usb_files.cpp)
 if(XSTATION_DETROIT_STANDALONE)
   set(app_manifest Detroit.appxmanifest)
+  # 2026-12-21: preparing a converted folder on the console (game_prepare.cpp); no PKG extraction, no keys.
+  list(APPEND host_sources game_prepare.cpp tlou_assets.cpp third_party/miniz/miniz_tinfl.c third_party/miniz/miniz_tdef.c third_party/miniz/miniz.c third_party/miniz/miniz_zip.c)
 else()
   if(NOT EXISTS "${XSTATION_PKG_KEYS_DIR}/pkg_keys.h")
     message(FATAL_ERROR "Provide -DXSTATION_PKG_KEYS_DIR=<local folder containing pkg_keys.h>. See docs/BUILD.md")
