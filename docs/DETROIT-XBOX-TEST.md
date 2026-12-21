@@ -16,7 +16,7 @@ O pacote não contém dados do jogo.
 2. **Home → Add**: envie o `.msix`; marque a opção de pacotes opcionais/dependências e adicione `Microsoft.VCLibs.x64.14.00.appx`. Se o portal pedir certificado, envie o `.cer`.
 3. A versão sobe a cada execução do CI (`0.1.<run>.0`), então uma instalação nova atualiza a anterior. Se o portal recusar por troca de certificado, desinstale a versão anterior (os arquivos em `LocalState` são apagados junto: copie-os antes).
 4. No Dev Home, selecione **Detroit: Become Human → View details** e mude o tipo de **App** para **Game**. Como App, o processo recebe bem menos memória e GPU.
-5. Jogo preparado, em ordem de prioridade: pasta indicada em `LocalState\mounts.txt` (linha `CUSA08344<TAB>caminho`); `LocalState\Games\CUSA08344`; pendrive em `<raiz>\XStation\CUSA08344` (onde o dashboard converte o PKG) ou `<raiz>\CUSA08344`. A pasta precisa ter `GameBoot\boot-linked.bin` e `GameData`. A tela inicial mostra `Game: <pasta>` quando encontra; nada é gravado no pendrive.
+5. Jogo preparado, em ordem de prioridade: pasta indicada em `LocalState\mounts.txt` (linha `CUSA08344<TAB>caminho`); `LocalState\Games\CUSA08344`; pendrive em `<raiz>\XStation\CUSA08344` (onde o dashboard converte o PKG) ou `<raiz>\CUSA08344`. A pasta precisa ter `GameData` (o PKG convertido). Se ainda não tiver `GameBoot\boot-linked.bin`, a tela mostra **Prepare game**: o app liga `eboot.bin` + `libc.prx` + `libSceFios2.prx`, gera `content.bin`, aceita só o SHA-256 da versão 1.00 e grava `GameBoot` na própria pasta (único lugar escrito no pendrive). Resultado no log: linha `detroit_prepare ok=…`. Uma pasta já preparada no pendrive tem prioridade sobre uma só convertida.
 
 ## O que registrar em cada sessão
 
