@@ -64,3 +64,6 @@ O 0.1.13.0 não carregou o runtime no console (`tlou-uwp-runtime.dll`, erro 126;
 - `build/msys-pin-lock.ps1` instala as versões exatas do lock antes de compilar e falha se alguma não existir mais no repositório do MSYS2;
 - `build/xbox-system-imports.ps1` grava `system-imports.txt` (toda função importada de fora do pacote) e inclui `MSIMG32.dll`/`gdiplus.dll` substitutos que só retornam erro (no console, `libcairo` e `gdk_pixbuf` falham com 126 enquanto `pangowin32`, que usa GDI32/USER32, carrega; só são usados pelos decodificadores SVG/imagem do FFmpeg);
 - se o runtime não carregar, o app grava `system-imports-missing.csv` (quem importa, DLL, função) e o log lista o que falta.
+- 0.1.16.0 no console: só `SDL3.dll` falhou (127): faltam `USER32!CreateIconFromResourceEx`, `USER32!GetRawInputBuffer` e `IMM32!ImmGetIMEFileNameA`. `build/build-sdl3-xbox.ps1` recompila o SDL3 da versão do lock com `build/xbox-sdl3/xbox_missing_imports.c`, que resolve essas três em tempo de execução (e falha como a API documenta quando não existem).
+
+O artefato `detroit-uwp-package` agora tem só: o `.msix`, `Microsoft.VCLibs.x64.14.00.appx` e o `.cer`. Hashes e a lista de arquivos ficam em `detroit-uwp-package-logs`.

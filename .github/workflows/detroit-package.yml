@@ -103,6 +103,8 @@ jobs:
           & .\build\build-runtimes.ps1 -MsysRoot $env:MSYS_ROOT -Titles CUSA08344 -Jobs 3 2>&1 | Tee-Object out/package-runtime.log
           $stage = Join-Path (Get-Location) 'out\detroit-stage'
           & .\build\stage-runtimes.ps1 -MsysRoot $env:MSYS_ROOT -Titles CUSA08344 -StageDirectory $stage
+          & .\build\build-sdl3-xbox.ps1 -MsysRoot $env:MSYS_ROOT -OutDirectory $stage 2>&1 | Tee-Object out/package-sdl3.log
+          if ($LASTEXITCODE -ne 0) { throw 'SDL3 for Xbox failed' }
           & .\build\xbox-system-imports.ps1 -MsysRoot $env:MSYS_ROOT -StageDirectory $stage 2>&1 | Tee-Object out/package-system-imports.log
           if ($LASTEXITCODE -ne 0) { throw 'System import inventory failed' }
           foreach ($dll in 'tlou-uwp-runtime.dll','vulkan_dzn.dll') {
@@ -149,15 +151,19 @@ jobs:
           Get-FileHash "$stage\Engines\CUSA08344\*.dll" -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } | Add-Content out/package-sha256.txt
           "commit: ${{ github.sha }}`nversion: $version" | Add-Content out/package-sha256.txt
           Remove-Item out\test-signing.pfx
+          # 2026-12-21: the download holds only what is installed: the app and its x64 dependency (and the
+          # certificate, in case the portal asks). Hashes and the file list go to the logs artifact.
+          New-Item -ItemType Directory -Force out\install | Out-Null
+          Copy-Item -LiteralPath $msix.FullName -Destination out\install\
+          $vclibs = Get-ChildItem out\AppPackages -Recurse -Filter 'Microsoft.VCLibs.x64.14.00.appx' | Select-Object -First 1
+          if (-not $vclibs) { throw 'VCLibs x64 dependency not produced' }
+          Copy-Item -LiteralPath $vclibs.FullName -Destination out\install\
+          Copy-Item -LiteralPath out\XStation-Detroit-test.cer -Destination out\install\
       - name: Upload sideload package
         uses: actions/upload-artifact@v4
         with:
           name: detroit-uwp-package
-          path: |
-            x/out/AppPackages/
-            x/out/XStation-Detroit-test.cer
-            x/out/package-sha256.txt
-            x/out/package-contents.txt
+          path: x/out/install/
           if-no-files-found: error
           retention-days: 14
       - name: Upload package logs

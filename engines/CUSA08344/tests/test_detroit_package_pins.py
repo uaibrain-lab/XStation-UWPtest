@@ -18,4 +18,12 @@ diag = app[app.index('void DiagnoseDependencies() {'):]
 assert diag.index('CheckSystemImports();') < diag.index('dependency-loads.csv')
 assert 'FindFirstFileExW((installed+L"\\\\*.dll").c_str()' in diag
 assert 'const DWORD runtimeLoadError=runtimeModule ? 0 : GetLastError();' in app
-print('PASS: Detroit package pins and system import check')
+assert wf.index('stage-runtimes.ps1 -MsysRoot') < wf.index('build-sdl3-xbox.ps1') < wf.index('xbox-system-imports.ps1')
+sdl = (root / 'build/build-sdl3-xbox.ps1').read_text()
+assert "foreach ($name in 'CreateIconFromResourceEx','GetRawInputBuffer','ImmGetIMEFileNameA')" in sdl and 'lacks exports of the MSYS2 one' in sdl
+shim = (root / 'build/xbox-sdl3/xbox_missing_imports.c').read_text()
+for n in ('CreateIconFromResourceEx', 'GetRawInputBuffer', 'ImmGetIMEFileNameA'):
+    assert f'void *__imp_{n} = (void *)xs_{n};' in shim, n
+# The download holds only the files that are installed.
+assert 'name: detroit-uwp-package\n          path: x/out/install/' in wf
+print('PASS: Detroit package pins, SDL3 for Xbox, system import check, install-only download')
