@@ -18,7 +18,7 @@ assert 'catch(const hresult_error& e)' in block and 'Log("usb_game_scan drives="
 # Nothing is written to the drive and no PKG code is involved.
 for banned in ('CreateFile', 'ofstream', 'Pkg', 'pkg_', 'DeleteFile', 'MoveFile'):
     assert banned not in block, banned
-assert 'text((L"Game: "+gameFolder).c_str(),16);' in app
+assert 'gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder).c_str());' in app
 # Preparation: the dashboard's verified routine, run on a worker thread from an explicit button.
 prep = app[app.index('    void PrepareGame() {'):]
 prep = prep[:prep.index('\n    }\n')]

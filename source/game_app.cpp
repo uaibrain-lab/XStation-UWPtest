@@ -70,6 +70,7 @@
 #ifdef XSTATION_DETROIT_STANDALONE
 #include "detroit_rumble.h"
 #include "game_prepare.h" // 2026-12-21: prepare a converted folder here (no PKG work, no keys)
+#include <fileapifromapp.h>
 #endif
 #ifndef XSTATION_DETROIT_STANDALONE
 #include "dashboard.h"
@@ -107,6 +108,96 @@ std::wstring localPath;
 std::wstring titleId, enginePath, gameFolder;
 #ifdef XSTATION_DETROIT_STANDALONE
 bool detroitNeedsPrepare=false; // gameFolder has GameData but no GameBoot\boot-linked.bin yet
+
+// 2026-12-21: save copies between the console and the game's USB folder. The engine keeps saves in
+// LocalState\Titles\CUSA08344\tlou-bb194-user\savedata (runtime_savedata.c layout); LocalState goes away
+// when the app is uninstalled, a copy on the drive does not. Plain calls are denied on USB drives (usb_files.cpp),
+// so these use the FromApp calls throughout. Only used from the launcher, before the game starts.
+namespace DetroitSaves {
+std::wstring LocalSaves() { return localPath+L"\\tlou-bb194-user\\savedata"; } // localPath = LocalState\Titles\CUSA08344
+bool IsDirectory(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    return GetFileAttributesExFromAppW(path.c_str(),GetFileExInfoStandard,&a) && (a.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY);
+}
+template<class F> void ForEach(const std::wstring& dir,F&& f) {
+    WIN32_FIND_DATAW d{};
+    const HANDLE h=FindFirstFileExFromAppW((dir+L"\\*").c_str(),FindExInfoBasic,&d,FindExSearchNameMatch,nullptr,0);
+    if(h==INVALID_HANDLE_VALUE) return;
+    do { if(wcscmp(d.cFileName,L".") && wcscmp(d.cFileName,L"..")) f(d); } while(FindNextFileW(h,&d));
+    FindClose(h);
+}
+struct Summary { unsigned slots=0; uint64_t files=0; ULARGE_INTEGER newest{}; };
+// Slots are the game's save directories (savedata\<user>\<title>\<dir>, not the .sce_sys metadata beside them).
+void Scan(const std::wstring& dir,Summary& out,int depth) {
+    ForEach(dir,[&](const WIN32_FIND_DATAW& d){
+        const std::wstring path=dir+L"\\"+d.cFileName;
+        if(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
+            const std::wstring name=d.cFileName;
+            if(depth==2 && !(name.size()>8 && name.compare(name.size()-8,8,L".sce_sys")==0) &&
+               !(name.size()>7 && name.compare(name.size()-7,7,L".memory")==0)) ++out.slots;
+            Scan(path,out,depth+1);
+        } else {
+            ++out.files;
+            ULARGE_INTEGER t; t.LowPart=d.ftLastWriteTime.dwLowDateTime; t.HighPart=d.ftLastWriteTime.dwHighDateTime;
+            if(t.QuadPart>out.newest.QuadPart) out.newest=t;
+        }
+    });
+}
+std::wstring When(ULARGE_INTEGER t) {
+    if(!t.QuadPart) return L"";
+    FILETIME ft{t.LowPart,t.HighPart},local{}; SYSTEMTIME st{};
+    if(!FileTimeToLocalFileTime(&ft,&local) || !FileTimeToSystemTime(&local,&st)) return L"";
+    wchar_t text[40]; swprintf(text,40,L"%02u/%02u/%04u %02u:%02u",st.wDay,st.wMonth,st.wYear,st.wHour,st.wMinute);
+    return text;
+}
+bool RemoveTree(const std::wstring& dir) {
+    if(!IsDirectory(dir)) return true;
+    bool ok=true;
+    ForEach(dir,[&](const WIN32_FIND_DATAW& d){
+        const std::wstring path=dir+L"\\"+d.cFileName;
+        if(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ok=RemoveTree(path)&&ok;
+        else { SetFileAttributesFromAppW(path.c_str(),FILE_ATTRIBUTE_NORMAL); ok=DeleteFileFromAppW(path.c_str())&&ok; }
+    });
+    return RemoveDirectoryFromAppW(dir.c_str())&&ok;
+}
+bool CopyTree(const std::wstring& from,const std::wstring& to,uint64_t& files,std::wstring& failed) {
+    if(!CreateDirectoryFromAppW(to.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) { failed=to; return false; }
+    bool ok=true;
+    ForEach(from,[&](const WIN32_FIND_DATAW& d){
+        if(!ok) return;
+        const std::wstring a=from+L"\\"+d.cFileName,b=to+L"\\"+d.cFileName;
+        if(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ok=CopyTree(a,b,files,failed);
+        else if(CopyFileFromAppW(a.c_str(),b.c_str(),FALSE)) ++files;
+        else { failed=a; ok=false; }
+    });
+    return ok;
+}
+// Copies a whole tree beside its destination first and swaps it in only when every file arrived, so a
+// pulled drive or a full disk leaves the previous copy as it was. The replaced tree is kept as <dest>.<keep>
+// when keep is given (restoring keeps the console's saves), else removed.
+bool Replace(const std::wstring& from,const std::wstring& dest,const std::wstring& keep,uint64_t& files,std::wstring& error) {
+    const std::wstring staging=dest+L".new";
+    RemoveTree(staging);
+    std::wstring failed;
+    if(!CopyTree(from,staging,files,failed)) {
+        error=L"could not copy "+failed+L" (error "+std::to_wstring(GetLastError())+L")";
+        RemoveTree(staging); return false;
+    }
+    const std::wstring old=keep.empty()?dest+L".old":dest+L"."+keep;
+    if(keep.empty()) RemoveTree(old);
+    if(IsDirectory(dest) && !MoveFileFromAppW(dest.c_str(),old.c_str())) {
+        error=L"could not move the previous copy aside (error "+std::to_wstring(GetLastError())+L")";
+        RemoveTree(staging); return false;
+    }
+    if(!MoveFileFromAppW(staging.c_str(),dest.c_str())) {
+        error=L"could not put the new copy in place (error "+std::to_wstring(GetLastError())+L")";
+        if(IsDirectory(old)) MoveFileFromAppW(old.c_str(),dest.c_str());
+        RemoveTree(staging); return false;
+    }
+    if(keep.empty()) RemoveTree(old);
+    return true;
+}
+} // namespace DetroitSaves
 #endif
 // XStation: Bloodborne's engine has its own entry points and folder names (1.09 layout).
 bool bbEngine=false;
@@ -632,7 +723,7 @@ struct App : ApplicationT<App> {
     void PrepareGame() {
         if (preparing.exchange(true)) return;
         prepareButton.IsEnabled(false); startButton.IsEnabled(false);
-        status.Text(L"Preparing the game\u2026");
+        status.Text(L"Preparando o jogo\u2026 (cerca de um minuto)");
         const std::wstring folder=gameFolder;
         const std::wstring engineDir=std::wstring(Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str())+L"\\"+enginePath;
         auto dispatcher=status.Dispatcher();
@@ -644,8 +735,128 @@ struct App : ApplicationT<App> {
             Log("detroit_prepare ok="+std::string(ok?"1":"0")+"; folder="+to_string(folder)+"; error="+to_string(error)+"; detail="+detail);
             dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,[this,ok,error]{
                 preparing=false;
-                if (ok) { detroitNeedsPrepare=false; status.Text(L"Prepared. Press Start."); prepareButton.Visibility(Visibility::Collapsed); startButton.IsEnabled(phase!=3); }
-                else { status.Text((L"Not prepared: "+error).c_str()); prepareButton.IsEnabled(true); }
+                if (ok) { detroitNeedsPrepare=false; status.Text(L"Jogo preparado. Aperte Jogar."); }
+                else { status.Text((L"Não foi possível preparar: "+error).c_str()); prepareButton.IsEnabled(true); }
+                RefreshLauncher();
+            });
+        }).detach();
+    }
+
+    // 2026-12-21: the launcher's state (game, saves) and the save copies to and from the game's USB folder.
+    TextBlock gameLine{nullptr}, gameDetail{nullptr}, saveLine{nullptr}, saveDetail{nullptr};
+    Button backupButton{nullptr}, restoreButton{nullptr};
+    Image launcherArt{nullptr};
+    Border launcherShade{nullptr};
+    std::atomic<bool> savesBusy{false};
+    static Media::SolidColorBrush Brush(uint8_t a,uint8_t r,uint8_t g,uint8_t b) { return Media::SolidColorBrush(Windows::UI::Color{a,r,g,b}); }
+    bool GameOutsideLocalState() const {
+        const std::wstring state=ApplicationData::Current().LocalFolder().Path().c_str();
+        return gameFolder.size()<state.size() || _wcsnicmp(gameFolder.c_str(),state.c_str(),state.size())!=0;
+    }
+    std::wstring SaveBackupFolder() const { return gameFolder+L"\\SaveBackup"; }
+    std::wstring LauncherArtPath() const {
+        for(const wchar_t* name:{L"pic1.png",L"pic0.png"}) {
+            const auto path=gameFolder+L"\\"+DataFolderName()+L"\\sce_sys\\"+name;
+            if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES) return path;
+        }
+        return {};
+    }
+    fire_and_forget LoadArtInto(std::wstring path,Image target) {
+        auto keep=get_strong();
+        std::ifstream file(path,std::ios::binary);
+        if(!file) co_return;
+        std::string bytes((std::istreambuf_iterator<char>(file)),{});
+        Windows::Storage::Streams::InMemoryRandomAccessStream stream;
+        Windows::Storage::Streams::DataWriter writer(stream);
+        writer.WriteBytes(array_view<const uint8_t>(reinterpret_cast<const uint8_t*>(bytes.data()),reinterpret_cast<const uint8_t*>(bytes.data())+bytes.size()));
+        co_await writer.StoreAsync();
+        writer.DetachStream();
+        stream.Seek(0);
+        Media::Imaging::BitmapImage image;
+        co_await image.SetSourceAsync(stream);
+        target.Source(image);
+    }
+    void FocusPrimary() {
+        if(prepareButton && prepareButton.Visibility()==Visibility::Visible && prepareButton.IsEnabled()) prepareButton.Focus(FocusState::Programmatic);
+        else if(startButton.IsEnabled()) startButton.Focus(FocusState::Programmatic);
+        else if(backupButton && backupButton.Visibility()==Visibility::Visible && backupButton.IsEnabled()) backupButton.Focus(FocusState::Programmatic);
+    }
+    void RefreshLauncher() {
+        if(!gameLine) return;
+        const bool ready=GetFileAttributesW((gameFolder+L"\\"+BootFolderName()+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES;
+        const bool usb=GameOutsideLocalState();
+        const bool busy=savesBusy.load()||preparing.load();
+        if(ready) { gameLine.Text(L"\u25CF  Pronto para jogar"); gameLine.Foreground(Brush(255,96,214,140)); }
+        else if(detroitNeedsPrepare) { gameLine.Text(L"\u25CF  Precisa ser preparado (só uma vez)"); gameLine.Foreground(Brush(255,245,190,80)); }
+        else { gameLine.Text(L"\u25CF  Jogo não encontrado"); gameLine.Foreground(Brush(255,240,100,100)); }
+        if(ready||detroitNeedsPrepare) gameDetail.Text(((usb?L"No pendrive: ":L"No console: ")+gameFolder).c_str());
+        else gameDetail.Text(L"Coloque a pasta convertida no pendrive como XStation\\CUSA08344 (ou CUSA08344) na raiz, ou em LocalState\\Games\\CUSA08344, e abra o app de novo.");
+        if(prepareButton) {
+            prepareButton.Visibility(!ready&&detroitNeedsPrepare ? Visibility::Visible : Visibility::Collapsed);
+            prepareButton.IsEnabled(!busy && phase!=3);
+        }
+        startButton.Visibility(ready||!detroitNeedsPrepare ? Visibility::Visible : Visibility::Collapsed);
+        startButton.IsEnabled(ready && !busy && !started && phase!=3);
+
+        DetroitSaves::Summary local; DetroitSaves::Scan(DetroitSaves::LocalSaves(),local,0);
+        if(local.files) saveLine.Text((std::to_wstring(local.slots)+(local.slots==1?L" save":L" saves")+L" no console \u00B7 último em "+DetroitSaves::When(local.newest)).c_str());
+        else saveLine.Text(L"Nenhum save no console ainda");
+        DetroitSaves::Summary copy;
+        if(usb) DetroitSaves::Scan(SaveBackupFolder()+L"\\savedata",copy,0);
+        if(!usb) saveDetail.Text(L"O jogo salva sozinho no console. Para guardar uma cópia fora do console, rode o jogo a partir do pendrive.");
+        else if(copy.files) saveDetail.Text((L"Cópia no pendrive: "+std::to_wstring(copy.slots)+(copy.slots==1?L" save":L" saves")+L" \u00B7 de "+DetroitSaves::When(copy.newest)).c_str());
+        else saveDetail.Text(L"Ainda sem cópia no pendrive. Os saves do console somem se o app for desinstalado.");
+        backupButton.Visibility(usb ? Visibility::Visible : Visibility::Collapsed);
+        backupButton.IsEnabled(usb && local.files && !busy && !started);
+        restoreButton.Visibility(usb && copy.files ? Visibility::Visible : Visibility::Collapsed);
+        restoreButton.IsEnabled(usb && copy.files && !busy && !started);
+    }
+    void BackupSaves() {
+        if(started || savesBusy.exchange(true)) return;
+        status.Text(L"Copiando os saves para o pendrive\u2026");
+        RefreshLauncher();
+        const std::wstring from=DetroitSaves::LocalSaves(),folder=SaveBackupFolder();
+        auto dispatcher=status.Dispatcher();
+        std::thread([this,from,folder,dispatcher]{
+            uint64_t files=0; std::wstring error;
+            const bool ok=(CreateDirectoryFromAppW(folder.c_str(),nullptr)||GetLastError()==ERROR_ALREADY_EXISTS)
+                && DetroitSaves::Replace(from,folder+L"\\savedata",L"",files,error);
+            if(!ok && error.empty()) error=L"could not create "+folder+L" (error "+std::to_wstring(GetLastError())+L")";
+            Log("detroit_save_backup ok="+std::string(ok?"1":"0")+"; files="+std::to_string(files)+"; to="+to_string(folder)+"; error="+to_string(error));
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,[this,ok,files,error]{
+                savesBusy=false;
+                status.Text(ok ? (L"Saves copiados para o pendrive ("+std::to_wstring(files)+L" arquivos).").c_str() : (L"A cópia falhou; a cópia anterior do pendrive foi mantida. "+error).c_str());
+                RefreshLauncher(); FocusPrimary();
+            });
+        }).detach();
+    }
+    fire_and_forget RestoreSaves() {
+        auto keep=get_strong();
+        if(started || savesBusy.exchange(true)) co_return;
+        RefreshLauncher();
+        ContentDialog ask;
+        ask.Title(box_value(L"Restaurar saves do pendrive?"));
+        TextBlock body; body.TextWrapping(TextWrapping::Wrap);
+        body.Text(L"Os saves do console serão trocados pela cópia do pendrive. Os saves atuais não são apagados: ficam guardados ao lado, numa pasta savedata.before-restore-<data>.");
+        ask.Content(body);
+        ask.PrimaryButtonText(L"Restaurar"); ask.CloseButtonText(L"Cancelar"); ask.DefaultButton(ContentDialogButton::Close);
+        const auto answer=co_await ask.ShowAsync();
+        if(answer!=ContentDialogResult::Primary) { savesBusy=false; RefreshLauncher(); FocusPrimary(); co_return; }
+        status.Text(L"Restaurando os saves do pendrive\u2026");
+        SYSTEMTIME st{}; GetLocalTime(&st);
+        wchar_t stamp[40]; swprintf(stamp,40,L"before-restore-%04u%02u%02u-%02u%02u%02u",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
+        const std::wstring from=SaveBackupFolder()+L"\\savedata",to=DetroitSaves::LocalSaves(),kept=stamp;
+        auto dispatcher=status.Dispatcher();
+        std::thread([this,from,to,kept,dispatcher]{
+            CreateDirectoryFromAppW(localPath.c_str(),nullptr);
+            CreateDirectoryFromAppW((localPath+L"\\tlou-bb194-user").c_str(),nullptr);
+            uint64_t files=0; std::wstring error;
+            const bool ok=DetroitSaves::Replace(from,to,kept,files,error);
+            Log("detroit_save_restore ok="+std::string(ok?"1":"0")+"; files="+std::to_string(files)+"; previous_kept_as="+to_string(to+L"."+kept)+"; error="+to_string(error));
+            dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,[this,ok,files,error]{
+                savesBusy=false;
+                status.Text(ok ? (L"Saves restaurados ("+std::to_wstring(files)+L" arquivos). Os anteriores ficaram guardados.").c_str() : (L"A restauração falhou; os saves do console não mudaram. "+error).c_str());
+                RefreshLauncher(); FocusPrimary();
             });
         }).detach();
     }
@@ -1025,6 +1236,12 @@ struct App : ApplicationT<App> {
         status.Text(L"Starting...");
 
         info.Visibility(Visibility::Collapsed); hud.Visibility(Visibility::Visible);
+#ifdef XSTATION_DETROIT_STANDALONE
+        // The launcher's picture and shade go; the loading picture covers the start until the game draws.
+        if(launcherArt) launcherArt.Visibility(Visibility::Collapsed);
+        if(launcherShade) launcherShade.Visibility(Visibility::Collapsed);
+        if(!loadingArt) ShowLoadingArt();
+#endif
 
         std::thread([this,cpuOnly] {
 
@@ -1117,6 +1334,73 @@ struct App : ApplicationT<App> {
 
         viewport.Child(gamePanel); root.Children().Append(viewport);
 
+#ifdef XSTATION_DETROIT_STANDALONE
+        // 2026-12-21: launcher for a TV and a controller: the game's own picture behind a shade, the game's
+        // state, the saves, and one obvious next action that already has focus (A presses it).
+        launcherArt=Image(); launcherArt.Stretch(Media::Stretch::UniformToFill);
+        launcherArt.HorizontalAlignment(HorizontalAlignment::Center); launcherArt.VerticalAlignment(VerticalAlignment::Center);
+        root.Children().Append(launcherArt);
+        if(const auto art=LauncherArtPath(); !art.empty()) LoadArtInto(art,launcherArt);
+        {
+            Media::LinearGradientBrush fade; fade.StartPoint(Windows::Foundation::Point{0,0}); fade.EndPoint(Windows::Foundation::Point{1,0});
+            const std::pair<double,uint8_t> stops[]={{0.0,250},{0.42,225},{0.75,120},{1.0,60}};
+            for(const auto& [offset,alpha]:stops) { Media::GradientStop stop; stop.Offset(offset); stop.Color(Windows::UI::Color{alpha,6,10,18}); fade.GradientStops().Append(stop); }
+            launcherShade=Border(); launcherShade.Background(fade); root.Children().Append(launcherShade);
+        }
+        info=StackPanel(); info.Padding(Thickness{96,72,64,48}); info.Spacing(8); info.MaxWidth(900);
+        info.HorizontalAlignment(HorizontalAlignment::Left); info.VerticalAlignment(VerticalAlignment::Center);
+        const auto line=[](Panel parent,const wchar_t* value,double size,Media::SolidColorBrush color) {
+            TextBlock block; block.Text(value); block.FontSize(size); block.TextWrapping(TextWrapping::Wrap);
+            block.Foreground(color); parent.Children().Append(block); return block;
+        };
+        const auto white=Brush(255,255,255,255),grey=Brush(255,160,170,186),accent=Brush(255,90,170,255);
+        const auto gap=[this](double height){ Border b; b.Height(height); info.Children().Append(b); };
+        const auto button=[](const wchar_t* label,bool primary) {
+            Button b; b.Content(box_value(label)); b.FontSize(primary?24:18); b.MinWidth(primary?280:220);
+            b.Padding(primary?Thickness{32,14,32,14}:Thickness{22,10,22,10});
+            b.Foreground(Media::SolidColorBrush(Windows::UI::Colors::White()));
+            b.Background(primary?Brush(255,30,120,220):Brush(200,44,54,72));
+            b.UseSystemFocusVisuals(true); return b;
+        };
+        line(info,L"Detroit: Become Human",54,white);
+        line(info,L"CUSA08344  \u00B7  versão 1.00  \u00B7  build de desenvolvimento",18,grey);
+        gap(28);
+        line(info,L"JOGO",15,accent);
+        gameLine=line(info,L"",26,white);
+        gameDetail=line(info,L"",16,grey);
+        gap(14);
+        StackPanel actions; actions.Orientation(Orientation::Horizontal); actions.Spacing(16);
+        prepareButton=button(L"Preparar jogo",true);
+        prepareButton.Click([this](const auto&,const auto&) { PrepareGame(); });
+        startButton=button(L"Jogar",true);
+        startButton.Click([this](const auto&,const auto&) { Start(); });
+        actions.Children().Append(prepareButton); actions.Children().Append(startButton);
+        info.Children().Append(actions);
+        status=line(info,L"",18,white);
+        gap(28);
+        line(info,L"SAVES",15,accent);
+        saveLine=line(info,L"",22,white);
+        saveDetail=line(info,L"",16,grey);
+        gap(10);
+        StackPanel saveActions; saveActions.Orientation(Orientation::Horizontal); saveActions.Spacing(16);
+        backupButton=button(L"Copiar saves para o pendrive",false);
+        backupButton.Click([this](const auto&,const auto&) { BackupSaves(); });
+        restoreButton=button(L"Restaurar do pendrive",false);
+        restoreButton.Click([this](const auto&,const auto&) { RestoreSaves(); });
+        saveActions.Children().Append(backupButton); saveActions.Children().Append(restoreButton);
+        info.Children().Append(saveActions);
+        gap(36);
+        line(info,L"No jogo: Menu abre o menu do jogo \u00B7 analógico esquerdo move \u00B7 analógico direito controla a câmera \u00B7 A confirma",15,grey);
+        memory=line(info,L"Lendo a memória do app\u2026",14,grey);
+        const auto installed=Windows::ApplicationModel::Package::Current().InstalledLocation().Path();
+        (void)installed;
+        const bool available=GetFileAttributesW((gameFolder+L"\\"+BootFolderName()+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES;
+        RefreshLauncher();
+        if(phase==3) status.Text(L"O app não conseguiu carregar o motor do jogo. Veja os logs em LocalState\\Titles\\CUSA08344.");
+        else if(available) status.Text(L"Aperte A para jogar.");
+        root.Children().Append(info);
+        root.Loaded([this](const auto&,const auto&){ FocusPrimary(); });
+#else
         info=StackPanel(); info.Padding(Thickness{40}); info.Spacing(16); info.VerticalAlignment(VerticalAlignment::Top);
 
         info.Background(Media::SolidColorBrush(Windows::UI::Color{255,16,24,39}));
@@ -1129,11 +1413,7 @@ struct App : ApplicationT<App> {
 
         };
 
-#ifdef XSTATION_DETROIT_STANDALONE
-        text(L"Detroit: Become Human",32);
-#else
         text(L"XStation",32);
-#endif
 
         status=text(L"Ready",22);
 
@@ -1152,30 +1432,21 @@ struct App : ApplicationT<App> {
 
         startButton.IsEnabled(available && phase!=3);
 
-#ifdef XSTATION_DETROIT_STANDALONE
-        if (available || detroitNeedsPrepare) text((L"Game: "+gameFolder).c_str(),16);
-        if (!available && detroitNeedsPrepare) text(L"This converted game is not prepared yet. Press Prepare game (once, about a minute); it checks the files are Detroit 1.00 and writes GameBoot into the game folder.",16);
-        else if (!available) text(L"No Detroit found. Put the converted game folder on a USB drive as XStation\\CUSA08344 (or CUSA08344) at the drive's root, or in LocalState\\Games\\CUSA08344, and reopen the app.",16);
-#else
         if (!available) text(L"This game has no prepared image.",16);
-#endif
 
-        if (!available && detroitNeedsPrepare && phase!=3) {
-            prepareButton=Button(); prepareButton.Foreground(Media::SolidColorBrush(Windows::UI::Colors::White()));
-            prepareButton.Background(Media::SolidColorBrush(Windows::UI::Color{255,42,59,80})); prepareButton.Content(box_value(L"Prepare game"));
-            prepareButton.Click([this](const auto&,const auto&) { PrepareGame(); });
-            info.Children().Append(prepareButton);
-        }
         info.Children().Append(startButton);
 
         memory=text(L"Reading app memory…",16); root.Children().Append(info);
+#endif
 
         hud=TextBlock(); hud.FontSize(16); hud.Margin(Thickness{12}); hud.VerticalAlignment(VerticalAlignment::Top);
 
         hud.Foreground(Media::SolidColorBrush(Windows::UI::Colors::White())); hud.Visibility(Visibility::Collapsed); root.Children().Append(hud);
 
         rootGrid=root;
+#ifndef XSTATION_DETROIT_STANDALONE
         if (available) ShowLoadingArt();
+#endif
 
         using SetTextHost=int(__cdecl*)(const TlouTextInputHost*);
         if (runtimeModule && !bbEngine) {

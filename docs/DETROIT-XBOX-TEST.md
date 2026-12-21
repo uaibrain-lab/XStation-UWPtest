@@ -47,3 +47,12 @@ Aprovação no CI é evidência de compilação e empacotamento, não de funcion
 ## Pré-carregamento de shaders
 
 Os pipelines usados numa sessão ficam no cache (`LocalState`, sobrevive a atualizações do app; é refeito quando uma versão nova muda o formato dos shaders). Na abertura seguinte eles são compilados antes do jogo: o HUD mostra `Preparing shaders: feitos / total`. No fim o log tem `shader_warmup_complete=true; graphics=…; compute=…; skipped=<entradas velhas>; elapsed_ms=…; reason=…` (reason 0 = cache carregado, 1 = primeira sessão sem cache, 2 = cache incompatível refeito, 3 = cache desligado). A primeira passagem por cada área ainda compila na hora: os shaders do PS4 só aparecem quando o jogo os usa.
+
+## Tela inicial e saves
+
+A tela inicial mostra o estado do jogo (pronto, precisa preparar, não encontrado) e um único botão principal já selecionado: **A** prepara ou inicia. O jogo salva sozinho em `LocalState\Titles\CUSA08344\tlou-bb194-user\savedata`, que é apagado se o app for desinstalado. Com o jogo no pendrive aparecem:
+
+- **Copiar saves para o pendrive** → `<pasta do jogo>\SaveBackup\savedata`. A cópia é feita ao lado e só substitui a anterior quando todos os arquivos chegaram (log `detroit_save_backup ok=…`).
+- **Restaurar do pendrive** → pede confirmação; os saves do console não são apagados, ficam em `savedata.before-restore-<data>` (log `detroit_save_restore ok=…`).
+
+Os dois só funcionam antes de apertar Jogar.
