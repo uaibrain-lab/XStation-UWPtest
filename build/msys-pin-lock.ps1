@@ -31,7 +31,7 @@ foreach ($name in $want.Keys) {
 if ($missing) { throw "Lock versions no longer in the MSYS2 repository ($($missing.Count)): $($missing -join ', ')" }
 # Signatures are not downloaded: record what was installed instead.
 Get-ChildItem -LiteralPath $cache -Filter '*.pkg.tar.zst' | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" }
-& $pacman -U --noconfirm --overwrite '*' @files
+& $pacman -U --noconfirm @files  # (no --overwrite '*': the MSYS runtime expands '*' to the files in the working directory)
 if ($LASTEXITCODE -ne 0) { throw 'pacman -U of the lock versions failed' }
 $wrong = @()
 foreach ($row in (& $pacman -Q)) {
