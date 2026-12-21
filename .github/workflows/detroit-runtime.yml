@@ -67,6 +67,8 @@ jobs:
         run: python3 engines/CUSA08344/tests/test_detroit_launcher.py
       - name: Detroit package pins
         run: python3 engines/CUSA08344/tests/test_detroit_package_pins.py
+      - name: Detroit Dozen render-target formats
+        run: python3 engines/CUSA08344/tests/test_detroit_dozen_rt_formats.py
       - name: Detroit skipped GPU work telemetry wiring
         run: python3 engines/CUSA08344/tests/test_detroit_skipped_work_telemetry.py
       - name: Detroit Vulkan subgroup stage regression
