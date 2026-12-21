@@ -1,0 +1,51 @@
+name: CLANG64 DLL imports (diagnostic)
+on:
+  push:
+    branches: ['detroit/dll-imports']
+  workflow_dispatch:
+jobs:
+  imports:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: msys2/setup-msys2@v2
+        id: msys
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-llvm-tools
+            mingw-w64-clang-x86_64-sdl3
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-zydis
+            mingw-w64-clang-x86_64-protobuf
+            mingw-w64-clang-x86_64-openssl
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-miniupnpc
+            mingw-w64-clang-x86_64-vulkan-loader
+      - name: System imports of each DLL that failed or loaded on the console
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: |
+          $bin = Join-Path $env:MSYS_ROOT 'clang64\bin'
+          $reader = Join-Path $bin 'llvm-readobj.exe'
+          & (Join-Path $env:MSYS_ROOT 'usr\bin\pacman.exe') -Q | Select-String 'abseil|ffmpeg|sdl3|openssl|cairo|x265|librsvg|gdk-pixbuf|pango|directx|dxil' | Out-String | Write-Output
+          $failed = 'SDL3.dll','avcodec-63.dll','avformat-63.dll','dxil.dll','libabsl_base-2605.0.0.dll','libabsl_int128-2605.0.0.dll','libabsl_raw_logging_internal-2605.0.0.dll','libabsl_spinlock_wait-2605.0.0.dll','libcairo-2.dll','libcrypto-3-x64.dll','libgdk_pixbuf-2.0-0.dll','libpangocairo-1.0-0.dll','librsvg-2-2.dll','libssl-3-x64.dll','libx265-217.dll'
+          $ok = 'avutil-61.dll','libc++.dll','libglib-2.0-0.dll','libgnutls-30.dll','libpango-1.0-0.dll','libprotobuf.dll','libtiff-6.dll','libx264-165.dll','libunwind.dll','libwinpthread-1.dll','vulkan-1.dll'
+          foreach ($group in @(@{n='FAILED';l=$failed},@{n='LOADED';l=$ok})) {
+            Write-Output "===== $($group.n) on the console ====="
+            foreach ($name in $group.l) {
+              $file = Join-Path $bin $name
+              if (-not (Test-Path $file)) { Write-Output "$name : not in clang64\bin"; continue }
+              $cur = $null; $system = [ordered]@{}
+              foreach ($line in (& $reader --coff-imports $file)) {
+                if ($line -match '^\s+Name: (.+\.dll)$') { $cur = $Matches[1]; if (-not (Test-Path (Join-Path $bin $cur))) { $system[$cur] = [System.Collections.Generic.List[string]]::new() } else { $cur = $null } ; continue }
+                if ($cur -and $line -match '^\s+Symbol: (\S+)') { $system[$cur].Add($Matches[1]) }
+              }
+              Write-Output "--- $name"
+              foreach ($k in $system.Keys) { Write-Output ("    {0}: {1}" -f $k, ($system[$k] -join ' ')) }
+              $local = (& $reader --coff-imports $file | Select-String '^\s+Name: (.+\.dll)$' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Where-Object { Test-Path (Join-Path $bin $_) }) -join ' '
+              Write-Output "    (package-local: $local)"
+            }
+          }
