@@ -267,12 +267,60 @@ void Log(const std::string& value) {
 
 }
 
+// 2026-12-21: on a failed runtime load, every function the packaged DLLs import from outside the package
+// (system-imports.txt, written at packaging by build/xbox-system-imports.ps1) is looked up on this console;
+// system-imports-missing.csv names each DLL or function the console lacks and who imports it.
+void CheckSystemImports() {
+    const std::wstring installed=winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str();
+    std::ifstream list(installed+L"\\system-imports.txt");
+    if(!list){ Log("system_imports_list=missing"); return; }
+    std::ofstream out(localPath+L"\\system-imports-missing.csv",std::ios::trunc);
+    out<<"importer,dll,function,dll_error\n";
+    std::map<std::string,std::pair<HMODULE,DWORD>> modules;
+    std::map<std::string,unsigned> missingBy;
+    std::string line; unsigned checked=0,missing=0;
+    while(std::getline(list,line)){
+        if(!line.empty()&&line.back()=='\r') line.pop_back();
+        if(line.size()>=3&&(unsigned char)line[0]==0xEF) line.erase(0,3);
+        const size_t a=line.find('\t'),b=a==std::string::npos?a:line.find('\t',a+1);
+        if(b==std::string::npos) continue;
+        const std::string importer=line.substr(0,a),dll=line.substr(a+1,b-a-1),function=line.substr(b+1);
+        auto [it,added]=modules.try_emplace(dll,std::pair<HMODULE,DWORD>{});
+        if(added){
+            const std::wstring wide(dll.begin(),dll.end());
+            HMODULE h=LoadLibraryExW(wide.c_str(),nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if(!h) h=LoadPackagedLibrary(wide.c_str(),0); // the package's stand-ins (MSIMG32, gdiplus)
+            it->second={h,h?0:GetLastError()};
+        }
+        ++checked;
+        const auto [h,error]=it->second;
+        if(!h || !GetProcAddress(h,function.c_str())){
+            ++missing; ++missingBy[importer+" -> "+dll];
+            out<<importer<<','<<dll<<','<<function<<','<<error<<'\n';
+            if(missing<=40) Log("system_import_missing importer="+importer+"; dll="+dll+"; function="+function+"; dll_error="+std::to_string(error));
+        }
+    }
+    for(const auto& [who,count]:missingBy) Log("system_imports_missing_by "+who+": "+std::to_string(count));
+    Log("system_imports_checked="+std::to_string(checked)+"; missing="+std::to_string(missing));
+}
 void DiagnoseDependencies() {
+    CheckSystemImports();
     std::ofstream out(localPath+L"\\dependency-loads.csv",std::ios::trunc);
     out<<"module,load_error\n";
     unsigned absent=0;
-    for (const auto* name:dependencyNames) {
-        HMODULE module=LoadPackagedLibrary(name,0);
+    // The DLLs actually in the package (dependency_names.h is a fixed list that goes stale with the build).
+    std::vector<std::wstring> packaged;
+    {
+        const std::wstring installed=winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str();
+        WIN32_FIND_DATAW d{};
+        const HANDLE h=FindFirstFileExW((installed+L"\\*.dll").c_str(),FindExInfoBasic,&d,FindExSearchNameMatch,nullptr,0);
+        if(h!=INVALID_HANDLE_VALUE){ do packaged.push_back(d.cFileName); while(FindNextFileW(h,&d)); FindClose(h); }
+        packaged.push_back(L"tlou-uwp-runtime.dll");
+    }
+    if(packaged.size()<=1) for(const auto* name:dependencyNames) packaged.push_back(name);
+    for (const auto& entry:packaged) {
+        const wchar_t* name=entry.c_str();
+        HMODULE module=LoadPackagedLibrary(entry==L"tlou-uwp-runtime.dll" ? (enginePath+L"\\"+entry).c_str() : name,0);
         const DWORD error=module ? 0 : GetLastError();
         out<<to_string(name)<<','<<error<<'\n';
         if (!module) { ++absent; Log("dependency_load_failed="+to_string(name)+"; error="+std::to_string(error)); }

@@ -56,3 +56,11 @@ A tela inicial mostra o estado do jogo (pronto, precisa preparar, não encontrad
 - **Restaurar do pendrive** → pede confirmação; os saves do console não são apagados, ficam em `savedata.before-restore-<data>` (log `detroit_save_restore ok=…`).
 
 Os dois só funcionam antes de apertar Jogar.
+
+## Dependências nativas (2026-12-21)
+
+O 0.1.13.0 não carregou o runtime no console (`tlou-uwp-runtime.dll`, erro 126; o "183" era um `GetLastError` lido tarde demais). O CI tinha montado o pacote com o MSYS2 do dia (SDL3 3.4.22, OpenSSL 4, abseil 2608, x265 224) em vez de `engines/CLANG64-PACKAGES.lock.txt`. Agora:
+
+- `build/msys-pin-lock.ps1` instala as versões exatas do lock antes de compilar e falha se alguma não existir mais no repositório do MSYS2;
+- `build/xbox-system-imports.ps1` grava `system-imports.txt` (toda função importada de fora do pacote) e inclui `MSIMG32.dll`/`gdiplus.dll` substitutos que só retornam erro (no console, `libcairo` e `gdk_pixbuf` falham com 126 enquanto `pangowin32`, que usa GDI32/USER32, carrega; só são usados pelos decodificadores SVG/imagem do FFmpeg);
+- se o runtime não carregar, o app grava `system-imports-missing.csv` (quem importa, DLL, função) e o log lista o que falta.

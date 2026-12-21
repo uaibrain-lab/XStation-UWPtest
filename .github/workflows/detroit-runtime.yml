@@ -65,6 +65,8 @@ jobs:
         run: sh engines/CUSA08344/tests/test_detroit_save_copies.sh
       - name: Detroit launcher
         run: python3 engines/CUSA08344/tests/test_detroit_launcher.py
+      - name: Detroit package pins
+        run: python3 engines/CUSA08344/tests/test_detroit_package_pins.py
       - name: Detroit skipped GPU work telemetry wiring
         run: python3 engines/CUSA08344/tests/test_detroit_skipped_work_telemetry.py
       - name: Detroit Vulkan subgroup stage regression
