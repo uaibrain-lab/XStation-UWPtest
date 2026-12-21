@@ -303,6 +303,45 @@ void CheckSystemImports() {
     for(const auto& [who,count]:missingBy) Log("system_imports_missing_by "+who+": "+std::to_string(count));
     Log("system_imports_checked="+std::to_string(checked)+"; missing="+std::to_string(missing));
 }
+#ifdef XSTATION_DETROIT_STANDALONE
+// Asks Dozen for an instance and its GPUs without the Vulkan loader, and checks what its instance creation
+// needs (dzn_instance_create: the DXIL validator, d3d12.dll and D3D12SerializeVersionedRootSignature).
+void ProbeDozen(HMODULE dozen) {
+    struct AppInfo { int sType; const void* next; const char* app; uint32_t appVersion; const char* engine; uint32_t engineVersion; uint32_t api; };
+    struct CreateInfo { int sType; const void* next; uint32_t flags; const AppInfo* app; uint32_t layers; const char* const* layerNames; uint32_t extensions; const char* const* extensionNames; };
+    using Negotiate=int(__stdcall*)(uint32_t*);
+    using GetProc=void*(__stdcall*)(void*,const char*);
+    using Create=int(__stdcall*)(const CreateInfo*,const void*,void**);
+    using Enumerate=int(__stdcall*)(void*,uint32_t*,void**);
+    using Destroy=void(__stdcall*)(void*,const void*);
+    std::string report;
+    const HMODULE d3d12=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    report+="d3d12="+std::string(d3d12?"1":"0")+"/"+std::to_string(d3d12?0:GetLastError());
+    report+="; serialize_versioned_root_sig="+std::string(d3d12&&GetProcAddress(d3d12,"D3D12SerializeVersionedRootSignature")?"1":"0");
+    HMODULE dxil=LoadPackagedLibrary(L"dxil.dll",0); const DWORD dxilError=dxil?0:GetLastError();
+    if(!dxil) dxil=LoadLibraryExW(L"dxil.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    report+="; dxil_dll="+std::string(dxil?"1":"0")+"/"+std::to_string(dxilError);
+    const auto negotiate=reinterpret_cast<Negotiate>(GetProcAddress(dozen,"vk_icdNegotiateLoaderICDInterfaceVersion"));
+    const auto getProc=reinterpret_cast<GetProc>(GetProcAddress(dozen,"vk_icdGetInstanceProcAddr"));
+    uint32_t icdVersion=5; const int negotiated=negotiate?negotiate(&icdVersion):-999;
+    report+="; icd_interface="+std::to_string(negotiated)+"/"+std::to_string(icdVersion);
+    const auto create=getProc?reinterpret_cast<Create>(getProc(nullptr,"vkCreateInstance")):nullptr;
+    if(create){
+        const AppInfo app{0,nullptr,"XStation probe",1,"XStation",1,(1u<<22)|(1u<<12)}; // Vulkan 1.1
+        const CreateInfo info{1,nullptr,0,&app,0,nullptr,0,nullptr};
+        void* instance=nullptr;
+        const int created=create(&info,nullptr,&instance);
+        report+="; create_instance="+std::to_string(created);
+        if(created==0&&instance){
+            const auto enumerate=reinterpret_cast<Enumerate>(getProc(instance,"vkEnumeratePhysicalDevices"));
+            uint32_t count=0; const int listed=enumerate?enumerate(instance,&count,nullptr):-999;
+            report+="; physical_devices="+std::to_string(listed)+"/"+std::to_string(count);
+            if(const auto destroy=reinterpret_cast<Destroy>(getProc(instance,"vkDestroyInstance"))) destroy(instance,nullptr);
+        }
+    } else report+="; create_instance=no_entry";
+    Log("detroit_dozen_probe "+report);
+}
+#endif
 void DiagnoseDependencies() {
     CheckSystemImports();
     std::ofstream out(localPath+L"\\dependency-loads.csv",std::ios::trunc);
@@ -589,7 +628,16 @@ void InitializeRuntime() {
     auto addVeh194=(PVOID(WINAPI*)(ULONG,PVECTORED_EXCEPTION_HANDLER))GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"AddVectoredExceptionHandler");
     auto removeVeh194=(ULONG(WINAPI*)(PVOID))GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"RemoveVectoredExceptionHandler");
     void* loadVeh194=addVeh194?addVeh194(1,LoadTrace194):nullptr;
+#ifdef XSTATION_DETROIT_STANDALONE
+    // 2026-12-21: the console's first run that got this far stopped at vkCreateInstance with
+    // VK_ERROR_INCOMPATIBLE_DRIVER. The loader's own report goes to tlou-stderr.log, and the driver is asked
+    // directly (detroit_dozen_probe) to tell a loader problem from a Dozen one.
+    if(GetEnvironmentVariableW(L"VK_LOADER_DEBUG",nullptr,0)==0){ _putenv_s("VK_LOADER_DEBUG","error,warn,info,driver"); SetEnvironmentVariableW(L"VK_LOADER_DEBUG",L"error,warn,info,driver"); }
+    if(const HMODULE dozen=LoadEngine(L"vulkan_dzn.dll")) ProbeDozen(dozen);
+    else Log("engine_dozen_load_error="+std::to_string(GetLastError()));
+#else
     if(!LoadEngine(L"vulkan_dzn.dll")) Log("engine_dozen_load_error="+std::to_string(GetLastError()));
+#endif
     runtimeModule=LoadEngine(bbEngine ? L"bb-uwp-runtime.dll" : L"tlou-uwp-runtime.dll");
     // 2026-12-21: the loader's error is kept now; the file writes below set ERROR_ALREADY_EXISTS (183) when they
     // replace a file, which used to be reported in its place.
