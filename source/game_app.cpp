@@ -543,6 +543,9 @@ void InitializeRuntime() {
     void* loadVeh194=addVeh194?addVeh194(1,LoadTrace194):nullptr;
     if(!LoadEngine(L"vulkan_dzn.dll")) Log("engine_dozen_load_error="+std::to_string(GetLastError()));
     runtimeModule=LoadEngine(bbEngine ? L"bb-uwp-runtime.dll" : L"tlou-uwp-runtime.dll");
+    // 2026-12-21: the loader's error is kept now; the file writes below set ERROR_ALREADY_EXISTS (183) when they
+    // replace a file, which used to be reported in its place.
+    const DWORD runtimeLoadError=runtimeModule ? 0 : GetLastError();
     // XStation (2026-11-09): the engine and its DLLs are loaded now; their file calls get the USB fallback too.
     Log("usb_fallback_slots_engine="+std::to_string(XStationUsbFilesInstall()));
     { std::wofstream report(localPath+L"\\usb-files.txt",std::ios::trunc); report<<XStationUsbFilesReport(); }
@@ -550,7 +553,7 @@ void InitializeRuntime() {
     if(loadTrace194!=INVALID_HANDLE_VALUE){CloseHandle(loadTrace194);loadTrace194=INVALID_HANDLE_VALUE;}
 
 
-    if (!runtimeModule) { loadError=GetLastError(); phase=3; Log("runtime_load_error="+std::to_string(loadError.load())); DiagnoseDependencies(); return; }
+    if (!runtimeModule) { loadError=runtimeLoadError; phase=3; Log("runtime_load_error="+std::to_string(loadError.load())); DiagnoseDependencies(); return; }
 
     if (bbEngine) {
         using InitializeBb=int(__cdecl*)(const char*,const char*);
@@ -1737,7 +1740,22 @@ struct App : ApplicationT<App> {
 
             if (phase==2) status.Text(L"Native runtime returned successfully.");
 
+#ifdef XSTATION_DETROIT_STANDALONE
+            if (phase==3) {
+                info.Visibility(Visibility::Visible);
+                if(launcherArt) launcherArt.Visibility(Visibility::Visible);
+                if(launcherShade) launcherShade.Visibility(Visibility::Visible);
+                const DWORD code=loadError.load();
+                wchar_t meaning[512]{};
+                if(code) FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,code,0,meaning,512,nullptr);
+                std::wstring text=L"O jogo parou ao iniciar. Resultado do motor: "+std::to_wstring(nativeResult.load())+L"; erro do carregador: "+std::to_wstring(code);
+                if(meaning[0]) { std::wstring m=meaning; while(!m.empty()&&(m.back()==L'\n'||m.back()==L'\r')) m.pop_back(); text+=L" ("+m+L")"; }
+                text+=L".\nLogs: LocalState\\Titles\\CUSA08344 (uwp-host.log, dependency-loads.csv, cxx-imports.csv, runtime-load-exceptions194.log, tlou-stdout.log, tlou-stderr.log).";
+                status.Text(text.c_str());
+            }
+#else
             if (phase==3) { info.Visibility(Visibility::Visible); status.Text(L"Startup stopped. Native result: "+to_hstring(nativeResult.load())+L"; loader error: "+to_hstring(static_cast<uint32_t>(loadError.load()))+L". See the app-local logs."); }
+#endif
 
         }
 
