@@ -5,7 +5,7 @@ name: Detroit UWP package
 on:
   workflow_dispatch:
   push:
-    branches: ['detroit/package-*', 'detroit/package-dashboard']
+    branches: ['detroit/package-*']
 permissions:
   contents: read
 concurrency:
@@ -50,12 +50,6 @@ jobs:
   package:
     needs: dozen
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        # standalone: boots only Detroit from LocalState/mounts.txt. dashboard: the XStation dashboard
-        # (USB browser, PKG -> game folder conversion, mount) with only the Detroit engine staged.
-        variant: [standalone, dashboard]
     timeout-minutes: 120
     steps:
       - name: Enable long paths
@@ -110,12 +104,9 @@ jobs:
             if (-not (Test-Path "$stage\Engines\CUSA08344\$dll")) { throw "Missing staged $dll" }
           }
           # Unique, increasing package version per CI run (workspace copy only).
-          if ('${{ matrix.variant }}' -eq 'dashboard') {
-            $manifest = 'source\Package.appxmanifest'; $standalone = 'OFF'; $version = "0.1.5.${{ github.run_number }}"
-          } else {
-            $manifest = 'source\Detroit.appxmanifest'; $standalone = 'ON'; $version = "0.1.${{ github.run_number }}.0"
-          }
-          (Get-Content $manifest -Raw) -replace '(<Identity [^>]*Version=")[0-9.]+(")', "`${1}$version`${2}" | Set-Content $manifest -Encoding utf8
+          $version = "0.1.${{ github.run_number }}.0"
+          $manifest = 'source\Detroit.appxmanifest'
+          (Get-Content $manifest -Raw) -replace 'Version="0\.1\.0\.0"', "Version=`"$version`"" | Set-Content $manifest -Encoding utf8
           if (-not (Select-String -Path $manifest -Pattern "Version=`"$version`"" -Quiet)) { throw 'Version not set' }
           # Test certificate: subject must equal the manifest Publisher.
           $publisher = ([xml](Get-Content $manifest)).Package.Identity.Publisher
@@ -126,7 +117,7 @@ jobs:
           Export-PfxCertificate -Cert $cert -FilePath out\test-signing.pfx -Password $pfxPassword | Out-Null
           Export-Certificate -Cert $cert -FilePath out\XStation-Detroit-test.cer | Out-Null
           $build = Join-Path (Get-Location) 'out\detroit-uwp'
-          cmake -S source -B $build -G 'Visual Studio 17 2022' -A x64 '-DCMAKE_SYSTEM_NAME=WindowsStore' '-DCMAKE_SYSTEM_VERSION=10.0' "-DXSTATION_RUNTIME_STAGE=$stage" "-DXSTATION_DETROIT_STANDALONE=$standalone"
+          cmake -S source -B $build -G 'Visual Studio 17 2022' -A x64 '-DCMAKE_SYSTEM_NAME=WindowsStore' '-DCMAKE_SYSTEM_VERSION=10.0' "-DXSTATION_RUNTIME_STAGE=$stage" '-DXSTATION_DETROIT_STANDALONE=ON'
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
           & $msbuild "$build\XStation.vcxproj" /m /p:Configuration=Release /p:Platform=x64 `
@@ -156,7 +147,7 @@ jobs:
       - name: Upload sideload package
         uses: actions/upload-artifact@v4
         with:
-          name: detroit-uwp-package-${{ matrix.variant }}
+          name: detroit-uwp-package
           path: |
             x/out/AppPackages/
             x/out/XStation-Detroit-test.cer
@@ -168,7 +159,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: detroit-uwp-package-logs-${{ matrix.variant }}
+          name: detroit-uwp-package-logs
           path: |
             x/out/package-*.log
             x/out/package-*.txt
