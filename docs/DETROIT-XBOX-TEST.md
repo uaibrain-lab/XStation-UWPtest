@@ -43,3 +43,7 @@ E, para cada capítulo testado, anote: capítulo/cena, o que apareceu errado (co
 3. O jogo chega ao menu, ao primeiro capítulo e ao primeiro save sem `native-*crash*.log`?
 
 Aprovação no CI é evidência de compilação e empacotamento, não de funcionamento no console.
+
+## Pré-carregamento de shaders
+
+Os pipelines usados numa sessão ficam no cache (`LocalState`, sobrevive a atualizações do app; é refeito quando uma versão nova muda o formato dos shaders). Na abertura seguinte eles são compilados antes do jogo: o HUD mostra `Preparing shaders: feitos / total`. No fim o log tem `shader_warmup_complete=true; graphics=…; compute=…; skipped=<entradas velhas>; elapsed_ms=…; reason=…` (reason 0 = cache carregado, 1 = primeira sessão sem cache, 2 = cache incompatível refeito, 3 = cache desligado). A primeira passagem por cada área ainda compila na hora: os shaders do PS4 só aparecem quando o jogo os usa.

@@ -417,8 +417,27 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 }
 
 extern "C" void runtime_heap_checkpoint(const char* where); // God of War port: BB_HEAP_CHECKPOINTS
+
+// Detroit (2026-12-21): preload progress for the host's HUD ("Preparing shaders: done / total")
+// through the tlou_shader_warmup_status ABI. Only counters: the preload itself is unchanged.
+namespace PreloadProgress {
+std::atomic<u64> state{0}; // 0 not started, 1 preloading, 2 finished
+std::atomic<u64> total{0}, done{0}, graphics{0}, compute{0}, stale{0}, elapsed_ms{0};
+std::atomic<u64> reason{0}; // 0 preloaded, 1 no cache yet, 2 incompatible cache rebuilt, 3 disabled
+std::chrono::steady_clock::time_point start;
+void Finish(u64 why) {
+    elapsed_ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count());
+    reason = why;
+    state.store(2, std::memory_order_release);
+}
+} // namespace PreloadProgress
+
 void PipelineCache::WarmUp() {
+    PreloadProgress::start = std::chrono::steady_clock::now();
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
+        PreloadProgress::Finish(3);
         return;
     }
 
@@ -451,6 +470,7 @@ void PipelineCache::WarmUp() {
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
     if (profile_data.empty()) {
         start_cache();
+        PreloadProgress::Finish(1);
         return;
     }
     if (profile_data.size() != sizeof(Shader::Profile)) {
@@ -468,6 +488,7 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "Pipeline cache isn't compatible with current system: rebuilding it");
         Storage::DataBase::Instance().Clear();
         start_cache();
+        PreloadProgress::Finish(2);
         return;
     }
     std::vector<u8> versions_data{};
@@ -478,6 +499,7 @@ void PipelineCache::WarmUp() {
         std::printf("Pipeline cache: written by another cache format, starting a new one\n");
         Storage::DataBase::Instance().Clear();
         start_cache();
+        PreloadProgress::Finish(2);
         return;
     }
 
@@ -503,6 +525,8 @@ void PipelineCache::WarmUp() {
         range_first = u32(std::strtoul(env, &end, 10));
         range_last = end && *end == '-' ? u32(std::strtoul(end + 1, nullptr, 10)) : range_first;
     }
+    PreloadProgress::total = Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey);
+    PreloadProgress::state.store(1, std::memory_order_release);
     const char* kind_env = std::getenv("BB_PRELOAD_KIND");
     const int only_kind = !kind_env ? -1 : kind_env[0] == 'c' ? 1 : kind_env[0] == 'g' ? 0 : -1;
     Storage::DataBase::Instance().ForEachBlob(
@@ -536,6 +560,11 @@ void PipelineCache::WarmUp() {
 
             if (result) {
                 ++num_pipelines;
+                ++(is_compute ? PreloadProgress::compute : PreloadProgress::graphics);
+            }
+            // Built here unless BB_PRELOAD_THREADS collects them for BuildPreloaded.
+            if (!preload_jobs) {
+                ++PreloadProgress::done;
             }
         });
 
@@ -553,6 +582,9 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
     }
+    PreloadProgress::stale = num_total_pipelines - num_pipelines;
+    PreloadProgress::done = PreloadProgress::total.load();
+    PreloadProgress::Finish(0);
 
     runtime_heap_checkpoint("warm-up before FinishPreload");
     Storage::DataBase::Instance().FinishPreload();
@@ -578,6 +610,7 @@ u32 PipelineCache::BuildPreloaded(std::vector<PreloadJob>& jobs) {
     const auto build = [&] {
         for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
             auto& job = jobs[i];
+            PreloadProgress::done.fetch_add(1, std::memory_order_relaxed);
             if (job.compute) {
                 job.compute_pipeline = std::make_unique<ComputePipeline>(
                     instance, scheduler, desc_heap, profile, *pipeline_cache, job.compute_key,
@@ -752,3 +785,28 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
 }
 
 } // namespace Shader
+
+// Detroit (2026-12-21): read by tlou194_uwp_entry.c. Layout of the host's ShaderWarmupStatus:
+// state, total, done, graphics, compute, skipped (stale), deferred (always 0), elapsed ms, reason.
+extern "C" uint32_t xstation_gpu_shader_preload(uint64_t* out, uint32_t count) {
+    namespace P = Vulkan::PreloadProgress;
+    if (!out || count < 9) {
+        return 0;
+    }
+    out[0] = P::state.load(std::memory_order_acquire);
+    out[1] = P::total;
+    out[2] = P::done;
+    out[3] = P::graphics;
+    out[4] = P::compute;
+    out[5] = P::stale;
+    out[6] = 0;
+    out[7] = out[0] == 2 ? P::elapsed_ms.load()
+                         : u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - P::start)
+                                   .count());
+    out[8] = P::reason;
+    for (uint32_t i = 9; i < count; ++i) {
+        out[i] = 0;
+    }
+    return 1;
+}

@@ -42,6 +42,9 @@ public:
     void Load(BlobType type, const std::string& name, std::vector<u32>& data);
 
     void ForEachBlob(BlobType type, const std::function<void(std::vector<u8>&& data)>& func);
+    /// Detroit (2026-12-21): how many blobs of a type the store holds, by name only (for the
+    /// preload progress shown by the host); nothing is read.
+    [[nodiscard]] u64 CountBlobs(BlobType type);
 
     /// bbport: the file for the Vulkan driver's pipeline cache, beside the blobs. It belongs to
     /// the GPU and driver, not to a build: Clear() keeps it.
