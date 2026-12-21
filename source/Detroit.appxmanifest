@@ -20,6 +20,15 @@
         <uap:DefaultTile Square310x310Logo="Assets\XS-Square310x310Logo.png" Wide310x150Logo="Assets\XS-Wide310x150Logo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#0C1424" />
       </uap:VisualElements>
+      <Extensions>
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="ps4pkg">
+            <uap:SupportedFileTypes>
+              <uap:FileType>.pkg</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

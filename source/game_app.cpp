@@ -1123,7 +1123,8 @@ struct App : ApplicationT<App> {
         startButton.IsEnabled(available && phase!=3);
 
 #ifdef XSTATION_DETROIT_STANDALONE
-        if (!available) text(L"Place your compatible prepared game in LocalState\\Games\\CUSA08344 and reopen the app.",16);
+        if (available) text((L"Game: "+gameFolder).c_str(),16);
+        else text(L"No prepared Detroit found. Put the converted game folder on a USB drive as XStation\\CUSA08344 (or CUSA08344) at the drive's root, or in LocalState\\Games\\CUSA08344, and reopen the app.",16);
 #else
         if (!available) text(L"This game has no prepared image.",16);
 #endif
@@ -1469,6 +1470,27 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             }
         }
 #ifdef XSTATION_DETROIT_STANDALONE
+        // 2026-12-21: no mount and no game in LocalState: use a prepared Detroit folder on a USB drive,
+        // <drive>\XStation\CUSA08344 (where the dashboard converts a PKG) or <drive>\CUSA08344. Read-only;
+        // the first drive that has one wins and the start screen names it.
+        if(!mountedGame && GetFileAttributesW((root+L"\\Games\\CUSA08344\\"+bootName+L"\\boot-linked.bin").c_str())==INVALID_FILE_ATTRIBUTES){
+            std::wstring seen;
+            try{
+                const auto drives=Windows::Storage::KnownFolders::RemovableDevices().GetFoldersAsync().get();
+                for(const auto& drive:drives){
+                    std::wstring driveRoot=drive.Path().c_str();
+                    while(!driveRoot.empty()&&driveRoot.back()==L'\\') driveRoot.pop_back();
+                    if(driveRoot.empty()) continue;
+                    seen+=(seen.empty()?L"":L",")+driveRoot;
+                    for(const wchar_t* sub:{L"\\XStation\\CUSA08344",L"\\CUSA08344"}){
+                        const std::wstring folder=driveRoot+sub;
+                        if(GetFileAttributesW((folder+L"\\"+bootName+L"\\boot-linked.bin").c_str())!=INVALID_FILE_ATTRIBUTES){ gameFolder=folder; mountedGame=true; break; }
+                    }
+                    if(mountedGame) break;
+                }
+            }catch(const hresult_error& e){ Log("usb_game_scan_error="+std::to_string(e.code().value)); }
+            Log("usb_game_scan drives="+to_string(seen)+"; found="+(mountedGame?to_string(gameFolder):std::string("none")));
+        }
         if(!mountedGame) gameFolder=root+L"\\Games\\CUSA08344";
         // Keep driver metadata in LocalState, never modify the supplied game folder.
         {

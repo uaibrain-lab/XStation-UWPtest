@@ -16,17 +16,17 @@ O pacote não contém dados do jogo.
 2. **Home → Add**: envie o `.msix`; marque a opção de pacotes opcionais/dependências e adicione `Microsoft.VCLibs.x64.14.00.appx`. Se o portal pedir certificado, envie o `.cer`.
 3. A versão sobe a cada execução do CI (`0.1.<run>.0`), então uma instalação nova atualiza a anterior. Se o portal recusar por troca de certificado, desinstale a versão anterior (os arquivos em `LocalState` são apagados junto: copie-os antes).
 4. No Dev Home, selecione **Detroit: Become Human → View details** e mude o tipo de **App** para **Game**. Como App, o processo recebe bem menos memória e GPU.
-5. O jogo preparado fica em `LocalState\Games\CUSA08344` (a tela inicial avisa se não encontrar). Device Portal → **File explorer → LocalAppData → XStation.Detroit_… → LocalState**.
+5. Jogo preparado, em ordem de prioridade: pasta indicada em `LocalState\mounts.txt` (linha `CUSA08344<TAB>caminho`); `LocalState\Games\CUSA08344`; pendrive em `<raiz>\XStation\CUSA08344` (onde o dashboard converte o PKG) ou `<raiz>\CUSA08344`. A pasta precisa ter `GameBoot\boot-linked.bin` e `GameData`. A tela inicial mostra `Game: <pasta>` quando encontra; nada é gravado no pendrive.
 
 ## O que registrar em cada sessão
 
 Antes de começar, anote o hash do commit e a versão (`package-sha256.txt`).
 
-Depois de cada sessão, copie de `LocalState`:
+Depois de cada sessão, copie de `LocalState\Titles\CUSA08344` (Device Portal → **File explorer → LocalAppData → <pacote Detroit> → LocalState**):
 
 | Arquivo | O que contém |
 |---|---|
-| `uwp-host.log` | Eventos do host, inclusive `gpu_skipped_work ...` sempre que a contagem muda |
+| `uwp-host.log` | Eventos do host: `usb_game_scan ...` (drives vistos e pasta usada), `gpu_skipped_work ...` sempre que a contagem muda |
 | `tlou-stderr.log` | Log do runtime e do Dozen: linha `dzn: caps SM=... HeapAtomic64=...`, `Skipped GPU work ...`, `Guest translation rejected ...` |
 | `tlou-stdout.log` | Saída padrão do runtime |
 | `app-memory.csv` | Memória (uso/limite/commit) e FPS de apresentação/únicos ao longo do tempo |
