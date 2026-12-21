@@ -10,7 +10,6 @@
 #include <inttypes.h>
 #include <cpuid.h>
 #include "runtime.h"
-#include "runtime_import_report.h"
 #include "gpu/bbgpu.h"
 #ifdef BB_UWP_RUNTIME_MODULE
 #define main bb_uwp_runtime_main
@@ -460,49 +459,6 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
-/* Called after GPU registration and binding validation, before guest entry. */
-static void apply_import_relocations(Segment *segments,uint64_t ns,const Reloc *relocs,uint64_t nr,
-                                     const uint64_t *bindings,const uint64_t *binding_kinds,
-                                     int native_libc,int strict_imports,unsigned char *traps,
-                                     unsigned char *data_traps,const char *report_dir) {
-    ImportReportRow *report=calloc(import_count ? (size_t)import_count*2 : 1,sizeof(*report));
-    unsigned char *unbound_seen = calloc(import_count + 1, 1);
-    if (!unbound_seen) fail("out of memory");
-    for (uint64_t i = 0; i < nr; ++i) {
-        uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
-                        : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
-                        : (uintptr_t)image + relocs[i].value;
-        if (relocs[i].kind) {
-            uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
-            ImportStatus status=IMPORT_UNRESOLVED;
-            if (resolved) {
-                value=resolved+relocs[i].addend;
-                status=(relocs[i].kind==1 &&
-                    (runtime_detroit_explicit_stub(resolved)||runtime_services_explicit_stub(resolved)))
-                    ? IMPORT_EXPLICIT_STUB : IMPORT_RESOLVED_RUNTIME;
-            }
-            else if (native_libc && bindings[relocs[i].value]) {
-                uint64_t address=bindings[relocs[i].value];
-                if (binding_kinds[relocs[i].value]!=relocs[i].kind || !mapped(segments,ns,address,relocs[i].addend+1)) fail("native export kind/range mismatch");
-                value=(uintptr_t)image+address+relocs[i].addend;
-                status=IMPORT_RESOLVED_NATIVE;
-            }
-            else if (relocs[i].value<import_count && !unbound_seen[relocs[i].value]) {
-                /* God of War port (2026-11-03): every import left to a trap, listed once at start,
-                 * so the missing ones are known before the game reaches them. */
-                unbound_seen[relocs[i].value]=1;
-                printf("Unbound import: %s %s (%s)\n",relocs[i].kind==2 ? "data" : "function",
-                       names[relocs[i].value],runtime_import_name(names[relocs[i].value]));
-            }
-            import_report_note(report,relocs[i].value,relocs[i].kind,status);
-        }
-        memcpy(image + relocs[i].target, &value, 8);
-    }
-    free(unbound_seen);
-    if (import_report_publish(report_dir,names,import_count,report,strict_imports))
-        fprintf(stderr,"Runtime: could not publish imports report; prior report (if any) is unchanged\n");
-    free(report);
-}
 /* Patches may also write past an executable segment's end up to its 4 KiB page boundary: those
  * bytes are mapped with the segment on every host (and PS4) and unused by the game, so they hold
  * patch code that does not fit in place (quit_menu.py). */
@@ -808,8 +764,31 @@ int main(int argc, char **argv) {
         t[8] = 0x48; t[9] = 0xb8; memcpy(t + 10, &handler, 8);
         t[18] = 0xff; t[19] = 0xe0;
     }
-    apply_import_relocations(segments,ns,relocs,nr,bindings,binding_kinds,native_libc,
-                             strict_imports,traps,data_traps,user_dir ? user_dir : (app0 ? "user" : "."));
+    unsigned char *unbound_seen = calloc(import_count + 1, 1);
+    if (!unbound_seen) fail("out of memory");
+    for (uint64_t i = 0; i < nr; ++i) {
+        uintptr_t value = relocs[i].kind == 2 ? (uintptr_t)(data_traps + page_size * relocs[i].value + relocs[i].addend)
+                        : relocs[i].kind == 1 ? (uintptr_t)(traps + 32 * relocs[i].value)
+                        : (uintptr_t)image + relocs[i].value;
+        if (relocs[i].kind) {
+            uintptr_t resolved = runtime_resolve(names[relocs[i].value], relocs[i].kind == 2);
+            if (resolved) value = resolved + relocs[i].addend;
+            else if (native_libc && bindings[relocs[i].value]) {
+                uint64_t address=bindings[relocs[i].value];
+                if (binding_kinds[relocs[i].value]!=relocs[i].kind || !mapped(segments,ns,address,relocs[i].addend+1)) fail("native export kind/range mismatch");
+                value=(uintptr_t)image+address+relocs[i].addend;
+            }
+            else if (relocs[i].value<import_count && !unbound_seen[relocs[i].value]) {
+                /* God of War port (2026-11-03): every import left to a trap, listed once at start,
+                 * so the missing ones are known before the game reaches them. */
+                unbound_seen[relocs[i].value]=1;
+                printf("Unbound import: %s %s (%s)\n",relocs[i].kind==2 ? "data" : "function",
+                       names[relocs[i].value],runtime_import_name(names[relocs[i].value]));
+            }
+        }
+        memcpy(image + relocs[i].target, &value, 8);
+    }
+    free(unbound_seen);
     /* The Hunter's Dream backend reads the game's code before the patches change it. */
     /* Bloodborne-specific online hooks disabled for this separate title. */
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
@@ -1040,4 +1019,3 @@ int main(int argc, char **argv) {
 #endif
     fail("entry unexpectedly returned");
 }
-

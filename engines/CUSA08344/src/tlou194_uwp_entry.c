@@ -18,14 +18,6 @@ uint32_t runtime_thread_tcb_offset(void);
 static volatile LONG started;
 __declspec(dllexport) uint32_t __cdecl tlou_uwp_initialize(void){return runtime_thread_tcb_offset();}
 __declspec(dllexport) uint32_t __cdecl tlou_uwp_abi_version(void){return 1;}
-/* Detroit: optional telemetry, looked up by name; hosts without it are unaffected. */
-uint32_t xstation_gpu_skipped_work(uint64_t*out,uint32_t count); /* vk_pipeline_cache.cpp */
-__declspec(dllexport) uint32_t __cdecl xstation_skipped_work(uint64_t*out,uint32_t count){return xstation_gpu_skipped_work(out,count);}
-/* Detroit (2026-12-21): shader preload progress for the host HUD. The host also asks for the
- * configure entry; Detroit's preload has no tunables there, so it only records the call. */
-uint32_t xstation_gpu_shader_preload(uint64_t*out,uint32_t count); /* vk_pipeline_serialization.cpp */
-__declspec(dllexport) uint32_t __cdecl tlou_shader_warmup_status(uint64_t*out,uint32_t count){return xstation_gpu_shader_preload(out,count);}
-__declspec(dllexport) void __cdecl tlou_shader_warmup_configure(uint32_t mode,uint64_t a,uint64_t b,uint64_t(__cdecl*memory)(void)){(void)mode;(void)a;(void)b;(void)memory;}
 __declspec(dllexport) const char* __cdecl tlou_uwp_identity(void){return "TLOU on Bloodborne windows-v1.9.4 / 3fabfa7a; UWP platform bridge; GPL-2.0-or-later";}
 static int set(const char*n,const char*v){return !_putenv_s(n,v)&&SetEnvironmentVariableA(n,v);}
 /* GPU hang reports (2026-11-02): the swapchain handed to the host leads to Dozen's own D3D12 device. */

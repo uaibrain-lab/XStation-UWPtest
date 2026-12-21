@@ -50,14 +50,11 @@ typedef struct { char *names; size_t count, *offsets; unsigned char *types; } Li
 /* commit: a save file opened for writing is written to a temporary copy (temp), which replaces
  * the file (commit) in one rename when closed: a crash or a kill mid-save leaves the old file
  * (from bbport 0.5, deadinside28#64). */
-/* A lease refers to a mount generation, not a table index (removal compacts
- * the table). Save descriptors own one until close completes its disk commit. */
-typedef struct { int used, host, dirty, writable, io_error; unsigned active_io; Listing *dir; size_t position; char path[512]; char *commit, *temp; uint64_t lease; } File;
-typedef struct { char guest[64]; char host[512]; int read_only; uint64_t id; size_t refs; } Mount;
+typedef struct { int used, host, dirty, writable; Listing *dir; size_t position; char path[512]; char *commit, *temp; } File;
+typedef struct { char guest[64]; char host[512]; } Mount;
 static File files[MAX_FILES];
 static Mount mounts[MAX_MOUNTS];
 static size_t mount_count, opens, reads, writes, missing;
-static uint64_t mount_serial;
 static uint64_t bytes_read;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 
@@ -87,50 +84,24 @@ static void remove_stale_temps(const char *dir,int depth) {
     closedir(d);
 }
 
-int runtime_file_mount_mode(const char *guest,const char *host,int read_only) {
-    if (strlen(guest)>=64 || strlen(host)>=512) return -1;
+int runtime_file_mount(const char *guest,const char *host) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
-        if (mounts[i].refs) { pthread_mutex_unlock(&lock); return -1; }
         snprintf(mounts[i].host,sizeof(mounts[i].host),"%s",host);
-        mounts[i].read_only=!!read_only;
         pthread_mutex_unlock(&lock); return 0;
     }
-    if (mount_count==MAX_MOUNTS) { pthread_mutex_unlock(&lock); return -1; }
+    if (mount_count==MAX_MOUNTS || strlen(guest)>=64 || strlen(host)>=512) { pthread_mutex_unlock(&lock); return -1; }
     snprintf(mounts[mount_count].guest,64,"%s",guest);
     snprintf(mounts[mount_count].host,512,"%s",host);
-    mounts[mount_count].read_only=!!read_only;
-    mounts[mount_count].id=++mount_serial;
-    mounts[mount_count].refs=0;
     ++mount_count;
-    /* A read-only inspection must not clean up files on disk. The next
-     * writable mount can recover abandoned temporary files as usual. */
-    if (save_path(guest) && !read_only) remove_stale_temps(host,0);
+    if (save_path(guest)) remove_stale_temps(host,0);
     pthread_mutex_unlock(&lock);
     return 0;
 }
-int runtime_file_mount(const char *guest,const char *host) {
-    return runtime_file_mount_mode(guest,host,0);
-}
-int runtime_file_unmount(const char *guest) {
-    int error=ENOENT;
+void runtime_file_unmount(const char *guest) {
     pthread_mutex_lock(&lock);
     for (size_t i=0;i<mount_count;++i) if (!strcmp(mounts[i].guest,guest)) {
-        if (mounts[i].refs) error=EBUSY;
-        else { mounts[i]=mounts[--mount_count]; error=0; }
-        break;
-    }
-    pthread_mutex_unlock(&lock);
-    return error;
-}
-/* A referenced mount cannot be removed or replaced, even if another thread
- * closes a descriptor before its host fsync/rename has finished. */
-static void release_mount(uint64_t lease) {
-    if (!lease) return;
-    pthread_mutex_lock(&lock);
-    for (size_t i=0;i<mount_count;++i) if (mounts[i].id==lease) {
-        --mounts[i].refs;
-        break;
+        mounts[i]=mounts[--mount_count]; break;
     }
     pthread_mutex_unlock(&lock);
 }
@@ -150,11 +121,8 @@ void runtime_file_configure(const char *app0,const char *user) {
         runtime_file_mount(guest,path);
     }
 }
-/* Resolve a guest path, check write policy and optionally acquire a save
- * mount lease in the same critical section. Non-save I/O needs no lease.
- * Returns 0 or a host errno; callers own the lease until host I/O finishes. */
-static int translate_mode(const char *guest,char *out,size_t size,int writing,uint64_t *lease) {
-    if (lease) *lease=0;
+/* Resolve a guest path to a host path; returns 0 or a host errno. */
+static int translate(const char *guest,char *out,size_t size) {
     if (!guest || !*guest) return ENOENT;
     char buffer[1024];
     if (guest[0]!='/') snprintf(buffer,sizeof(buffer),"/app0/%s",guest);
@@ -162,16 +130,14 @@ static int translate_mode(const char *guest,char *out,size_t size,int writing,ui
     for (const char *p=buffer;(p=strstr(p,".."));p+=2)
         if ((p==buffer || p[-1]=='/') && (p[2]==0 || p[2]=='/')) return EACCES;
     pthread_mutex_lock(&lock);
-    size_t best=0; Mount *m=NULL;
+    size_t best=0; const Mount *m=NULL;
     for (size_t i=0;i<mount_count;++i) {
         size_t n=strlen(mounts[i].guest);
         if (!strncmp(buffer,mounts[i].guest,n) && (buffer[n]=='/' || !buffer[n]) && n>best) { best=n; m=&mounts[i]; }
     }
     int result=0;
     if (!m) result=ENOENT;
-    else if (writing && m->read_only) result=EROFS;
     else if ((size_t)snprintf(out,size,"%s%s",m->host,buffer+best)>=size) result=ENAMETOOLONG;
-    else if (lease && save_path(m->guest)) { ++m->refs; *lease=m->id; }
     pthread_mutex_unlock(&lock);
     if (!result && strstr(out,"/dvdroot_ps4/")) {
         const char *language=getenv("BB_LANGUAGE");
@@ -214,9 +180,6 @@ static int translate_mode(const char *guest,char *out,size_t size,int writing,ui
     }
     if (result==ENOENT) fprintf(stderr,"Runtime: no mount for guest path %s\n",guest);
     return result;
-}
-static int translate(const char *guest,char *out,size_t size) {
-    return translate_mode(guest,out,size,0,NULL);
 }
 static int host_flags(int flags) {
     int r;
@@ -318,34 +281,20 @@ static int copy_contents(int from,int to) {
             int w=(int)write(to,buffer+done,(unsigned)(n-done));
             if (w<0 && errno==EINTR) continue;
             if (w<0) return -1;
-            /* A positive request that makes no progress cannot complete the
-             * staging copy. Abort instead of spinning with a partial save. */
-            if (!w) { errno=EIO; return -1; }
             done+=w;
         }
     }
 }
 /* A save file open for writing is its copy to the operations by path too (the game stats the
  * file it is writing, which may not exist yet: it renames the old one to its backup first). */
-static File *current_copy(char *path,size_t size,int write) {
-    File *transaction=NULL;
+static void current_copy(char *path,size_t size,int write) {
     pthread_mutex_lock(&lock);
     for (int i=3;i<MAX_FILES;++i)
-        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) {
-            snprintf(path,size,"%s",files[i].temp);
-            if (write) { files[i].dirty=1; ++files[i].active_io; transaction=&files[i]; }
-            break;
-        }
+        if (files[i].used && files[i].commit && !strcmp(files[i].commit,path)) { snprintf(path,size,"%s",files[i].temp); files[i].dirty|=write; break; }
     pthread_mutex_unlock(&lock);
-    return transaction;
-}
-/* Close can report delayed I/O errors even after writes or fsync succeeded.
- * Do not retry close: on some hosts the descriptor has already been freed. */
-static int close_error(int fd) {
-    return close(fd) ? (errno ? errno : EIO) : 0;
 }
 /* Returns the descriptor of the copy, or -(errno). */
-static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp,int *dirty) {
+static int open_for_commit(const char *path,const char *source,int flags,int mode,char **commit,char **temp) {
     int hf=host_flags(flags)&~O_DIRECTORY;
 #ifdef _WIN32
     const int file_mode=_S_IREAD|_S_IWRITE;
@@ -375,17 +324,9 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
         int in=open(source,O_RDONLY|O_CLOEXEC);
 #endif
         if (in<0 || copy_contents(in,out)) e=errno ? errno : EIO;
-        if (in>=0) {
-            int closed=close_error(in);
-            if (!e) e=closed;
-        }
+        if (in>=0) close(in);
     }
-    if (out>=0) {
-        int closed=close_error(out);
-        if (!e) e=closed;
-    }
-    /* Never hand a guest a descriptor for a staging copy whose preparation
-     * failed. The original checkpoint has not been touched. */
+    if (out>=0) close(out);
     int host=e ? -1 : open(t,hf&~(O_CREAT|O_EXCL|O_TRUNC));
     if (host<0) {
         if (!e) e=errno;
@@ -393,21 +334,12 @@ static int open_for_commit(const char *path,const char *source,int flags,int mod
         return -e;
     }
     *commit=c; *temp=t;
-    /* O_CREAT on a missing file and O_TRUNC are mutations even when the
-     * guest never writes a byte. Commit only on close, like ordinary writes. */
-    *dirty=!exists || (hf&O_TRUNC)!=0;
     return host;
 }
 static int commit_file(const File *f) {
-    /* A later successful flush cannot repair a previous failed mutation.
-     * Abort publication even when the descriptor was otherwise dirty. */
-    int e=f->io_error;
-    if (!e && f->dirty && fsync(f->host)) e=errno ? errno : EIO;
-    int closed=close_error(f->host);
-    if (!e) e=closed;
-    /* Even a successful fsync does not authorize publication after a close
-     * error. Preserve the first error and discard the uncommitted copy. */
-    if (!f->dirty && !e) { unlink(f->temp); return 0; }
+    if (!f->dirty) { close(f->host); unlink(f->temp); return 0; } /* opened for writing, not written */
+    int e=fsync(f->host) ? errno : 0;
+    close(f->host);
 #ifdef _WIN32
     /* POSIX rename replaces the old file in one step; MoveFileEx does with REPLACE_EXISTING. */
     if (!e && !MoveFileExA(f->temp,f->commit,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
@@ -433,10 +365,13 @@ static int commit_file(const File *f) {
     return 0;
 }
 /* All operations return >=0 or -(host errno); wrappers adapt the convention. */
-static int64_t open_translated(const char *guest,int flags,int mode,char *path,size_t path_size,uint64_t lease) {
-    int e;
+static int64_t do_open(const char *guest,int flags,int mode) {
+    runtime_quit_on_open(guest);
+    if (game_path(guest) && (flags & (3|0x8|0x200|0x400|0x800))) return -EROFS;
+    char path[1024];
+    int e=translate(guest,path,sizeof(path));
+    if (e) return -e;
     char *commit=NULL, *temp=NULL;
-    int dirty=0;
 #ifdef _WIN32
     /* Windows cannot open a directory as a CRT descriptor: directories are listings only. */
     (void)mode;
@@ -455,10 +390,10 @@ static int64_t open_translated(const char *guest,int flags,int mode,char *path,s
             char current[1024];
             snprintf(current,sizeof(current),"%s",path);
             current_copy(current,sizeof(current),0);
-            host=open_for_commit(path,current,flags,mode,&commit,&temp,&dirty);
+            host=open_for_commit(path,current,flags,mode,&commit,&temp);
             if (host<0) { errno=-host; host=-1; }
         } else {
-            if (save_path(guest)) current_copy(path,path_size,0);
+            if (save_path(guest)) current_copy(path,sizeof(path),0);
             host=open(path,host_flags(flags)&~O_DIRECTORY,_S_IREAD|_S_IWRITE);
         }
         if (save_trace() && save_path(guest))
@@ -476,10 +411,10 @@ static int64_t open_translated(const char *guest,int flags,int mode,char *path,s
         char current[1024];
         snprintf(current,sizeof(current),"%s",path);
         current_copy(current,sizeof(current),0);
-        host=open_for_commit(path,current,flags,mode,&commit,&temp,&dirty);
+        host=open_for_commit(path,current,flags,mode,&commit,&temp);
         if (host<0) { errno=-host; host=-1; }
     } else {
-        if (save_path(guest)) current_copy(path,path_size,0);
+        if (save_path(guest)) current_copy(path,sizeof(path),0);
         host=open(path,host_flags(flags),mode ? mode : 0644);
     }
     if (save_trace() && save_path(guest))
@@ -501,7 +436,7 @@ static int64_t open_translated(const char *guest,int flags,int mode,char *path,s
         if (temp) unlink(temp);
         free(commit); free(temp); return -EMFILE;
     }
-    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.dirty=dirty,.writable=(flags&3)!=0,.lease=lease};
+    files[fd]=(File){.used=1,.host=host,.dir=dir,.commit=commit,.temp=temp,.writable=(flags&3)!=0};
     snprintf(files[fd].path,sizeof(files[fd].path),"%s",guest);
     ++opens;
     pthread_mutex_unlock(&lock);
@@ -519,28 +454,11 @@ static int64_t open_translated(const char *guest,int flags,int mode,char *path,s
     }
     return fd;
 }
-/* On successful open transfer the lease to the descriptor. Errors keep
- * ownership here, including failed host open and descriptor exhaustion. */
-static int64_t do_open(const char *guest,int flags,int mode) {
-    runtime_quit_on_open(guest);
-    const int writing=(flags & (3|0x8|0x200|0x400|0x800))!=0;
-    if (game_path(guest) && writing) return -EROFS;
-    char path[1024]; uint64_t lease;
-    int e=translate_mode(guest,path,sizeof(path),writing,&lease);
-    if (e) return -e;
-    int64_t r=open_translated(guest,flags,mode,path,sizeof(path),lease);
-    if (r<0) release_mount(lease);
-    return r;
-}
 static int64_t do_close(int fd) {
     if (fd>=0 && fd<3) return 0;
     pthread_mutex_lock(&lock);
     File *f=get(fd);
     if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
-    /* Do not detach/reuse a descriptor while host I/O still owns it.
-     * A read can otherwise hit an unrelated, recycled host fd; a mutation
-     * can alter that file or report its error to a new transaction. */
-    if (f->active_io) { pthread_mutex_unlock(&lock); return -EBUSY; }
     File closed=*f;
     *f=(File){0};
     pthread_mutex_unlock(&lock);
@@ -556,46 +474,20 @@ static int64_t do_close(int fd) {
     if (save_trace() && save_path(closed.path))
         printf("Save trace: close(fd %d, %s)%s -> %d\n",fd,closed.path,closed.temp ? closed.dirty ? " commit" : " unwritten" : "",result);
     free(closed.commit); free(closed.temp);
-    release_mount(closed.lease);
     return result;
 }
-/* Every host operation pins its guest descriptor, not only transactions:
- * close must not release/recycle the host fd while that operation is in
- * flight. Stdio (0-2) is not managed by the guest table. */
-static int begin_file_io(int fd,int writing,File **pin) {
-    *pin=NULL;
+static int host_fd(int fd) {
     if (fd>=0 && fd<3) return fd;
-    pthread_mutex_lock(&lock);
     File *f=get(fd);
-    int h=-1;
-    if (f && (!writing || f->writable) && f->host>=0) {
-        h=f->host;
-        if (writing) {
-            if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
-            f->dirty=1;
-        }
-        ++f->active_io; *pin=f;
-    }
-    pthread_mutex_unlock(&lock);
-    return h;
+    return f ? f->host : -1;
 }
-/* Called under lock; keep the first hard storage failure until close. */
-static void remember_storage_error(File *f,int error) {
-    if (!f->temp || f->io_error) return;
-    switch (error) {
-        case EIO: case ENOSPC: case EFBIG: case EROFS: case ENODEV:
-#ifdef EDQUOT
-        case EDQUOT:
-#endif
-            f->io_error=error; break;
-    }
-}
-static void finish_file_io(File *pin,int storage_error) {
-    if (!pin) return;
-    pthread_mutex_lock(&lock);
-    if (storage_error) remember_storage_error(pin,storage_error);
-    --pin->active_io;
-    pthread_mutex_unlock(&lock);
+static int host_fd_written(int fd) {
+    if (fd>=0 && fd<3) return fd;
+    File *f=get(fd);
+    if (!f) return -1;
+    if (!f->dirty && save_trace() && save_path(f->path)) printf("Save trace: first write to fd %d (%s)\n",fd,f->path);
+    f->dirty=1;
+    return f->host;
 }
 #ifdef _WIN32
 /* The CRT reads and writes at most INT_MAX bytes per call. */
@@ -659,8 +551,7 @@ static int bounce_worthy(const void *buffer) { return buffer && (errno==EINVAL |
  * thread, destination and result; BB_FILE_TRACE_THREAD=<substring> limits it to matching threads. */
 static void trace_io(const char *op,int fd,const void *buffer,uint64_t size,int64_t offset,int64_t result);
 static int64_t do_read(int fd,void *buffer,uint64_t size) {
-    File *pin;
-    int h=begin_file_io(fd,0,&pin);
+    int h=host_fd(fd);
     if (h<0) return -EBADF;
     runtime_memory_io_backpressure(size);
     runtime_memory_pager_pin(buffer,size,1);
@@ -670,124 +561,85 @@ static int64_t do_read(int fd,void *buffer,uint64_t size) {
         const int64_t at=host_lseek(h,0,SEEK_CUR);
         if (at>=0 && (n=bounce_pread(h,buffer,size,at))>=0) host_lseek(h,at+n,SEEK_SET);
     }
-    int e=n<0 ? (errno ? errno : EIO) : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    trace_io("read",fd,buffer,size,-1,e ? -e : n);
-    finish_file_io(pin,0); /* A failed read must not poison a successful write. */
-    if (e) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,e); return -e; }
+    trace_io("read",fd,buffer,size,-1,n<0 ? -errno : n);
+    if (n<0) { if (audio_trace()) printf("Audio trace: read(fd %d, %llu) failed, errno %d\n",fd,(unsigned long long)size,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pread(int fd,void *buffer,uint64_t size,int64_t offset) {
-    File *pin;
-    int h=begin_file_io(fd,0,&pin);
+    int h=host_fd(fd);
     if (h<0) return -EBADF;
     runtime_memory_io_backpressure(size);
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_write(buffer,size);
     ssize_t n=pread(h,buffer,size,offset);
     if (n<0 && bounce_worthy(buffer)) n=bounce_pread(h,buffer,size,offset);
-    int e=n<0 ? (errno ? errno : EIO) : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    trace_io("pread",fd,buffer,size,offset,e ? -e : n);
-    finish_file_io(pin,0);
-    if (e) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,e); return -e; }
+    trace_io("pread",fd,buffer,size,offset,n<0 ? -errno : n);
+    if (n<0) { if (audio_trace()) printf("Audio trace: pread(fd %d, %llu @%lld) failed, errno %d\n",fd,(unsigned long long)size,(long long)offset,errno); return -errno; }
     __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED); __atomic_add_fetch(&bytes_read,(uint64_t)n,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_write(int fd,const void *buffer,uint64_t size) {
-    File *pin;
-    int h=begin_file_io(fd,1,&pin);
+    int h=host_fd_written(fd);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=host_write(h,buffer,size);
-    int e=n<0 ? (errno ? errno : EIO) : pin && pin->temp && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    finish_file_io(pin,e);
-    if (e) return -e;
+    if (n<0) return -errno;
     __atomic_add_fetch(&writes,1,__ATOMIC_RELAXED);
     return n;
 }
 static int64_t do_pwrite(int fd,const void *buffer,uint64_t size,int64_t offset) {
-    File *pin;
-    int h=begin_file_io(fd,1,&pin);
+    int h=host_fd_written(fd);
     if (h<0) return -EBADF;
     runtime_memory_pager_pin(buffer,size,1);
     touch_for_read(buffer,size);
     ssize_t n=pwrite(h,buffer,size,offset);
-    int e=n<0 ? (errno ? errno : EIO) : pin && pin->temp && size && !n ? EIO : 0;
     runtime_memory_pager_pin(buffer,size,-1);
-    finish_file_io(pin,e);
-    return e ? -e : n;
+    return n<0 ? -errno : n;
 }
 static int64_t do_lseek(int fd,int64_t offset,int whence) {
-    pthread_mutex_lock(&lock);
     File *f=get(fd);
-    if (!f) { pthread_mutex_unlock(&lock); return -EBADF; }
-    if (whence<0 || whence>2) { pthread_mutex_unlock(&lock); return -EINVAL; }
+    if (!f) return -EBADF;
+    if (whence<0 || whence>2) return -EINVAL;
     if (f->dir) {
-        /* Directory offsets are entry indices for getdirentries; serialize
-         * the cursor with getdents and close under the table lock. */
-        int64_t result=-EINVAL;
-        if (whence==0 && offset>=0) { f->position=(size_t)offset; result=offset; }
-        pthread_mutex_unlock(&lock);
-        return result;
+        /* Directory offsets are entry indices for getdirentries. */
+        if (whence==0 && offset>=0) { f->position=(size_t)offset; return offset; }
+        return -EINVAL;
     }
-    const int h=f->host;
-    ++f->active_io;
-    pthread_mutex_unlock(&lock);
-    int64_t r=host_lseek(h,offset,whence);
-    if (r<0) r=-(errno ? errno : EIO);
-    trace_io(whence==0 ? "lseek_set" : whence==1 ? "lseek_cur" : "lseek_end",fd,NULL,0,offset,r);
-    finish_file_io(f,0);
-    return r;
+    int64_t r=host_lseek(f->host,offset,whence);
+    trace_io(whence==0 ? "lseek_set" : whence==1 ? "lseek_cur" : "lseek_end",fd,NULL,0,offset,r<0 ? -errno : r);
+    return r<0 ? -errno : r;
 }
 static int64_t do_fstat(int fd,GuestStat *out) {
-    File *pin=NULL;
-    int h=-1;
-    if (fd>=0 && fd<3) h=fd;
-    else {
-        pthread_mutex_lock(&lock);
-        pin=get(fd);
-        if (pin) { ++pin->active_io; h=pin->host; }
-        pthread_mutex_unlock(&lock);
-    }
+    int h=host_fd(fd);
     HostStat s;
-    int64_t result=-EBADF;
-    if (h>=0) {
-        if (!out) result=-EFAULT;
-        else if (host_fstat(h,&s)) result=-(errno ? errno : EIO);
-        else { convert_stat(&s,out); result=0; }
-    }
 #ifdef _WIN32
-    else if (pin && pin->dir) {
-        /* Windows directories are listings only. Keep the descriptor/mount
-         * pinned while resolving and querying the path outside the lock. */
-        char path[1024];
-        if (!out) result=-EFAULT;
-        else if (!translate(pin->path,path,sizeof(path)) && !host_stat(path,&s)) {
-            convert_stat(&s,out); result=0;
-        }
+    if (h<0) { /* directory: a listing only, stat the path it was opened with */
+        File *f=get(fd); char path[1024];
+        if (!f || !f->dir) return -EBADF;
+        if (!out) return -EFAULT;
+        if (translate(f->path,path,sizeof(path)) || host_stat(path,&s)) return -EBADF;
+        convert_stat(&s,out); return 0;
     }
+#else
+    if (h<0) return -EBADF;
 #endif
-    finish_file_io(pin,0);
-    return result;
-}
-static int64_t stat_path(const char *guest,GuestStat *out,int writing) {
-    char path[1024]; HostStat s; uint64_t lease;
-    int e=translate_mode(guest,path,sizeof(path),writing,&lease);
-    if (e) return -e;
-    if (save_path(guest)) current_copy(path,sizeof(path),0);
-    int r=0;
-    if (!out) r=-EFAULT;
-    else if (host_stat(path,&s)) r=-errno;
-    else convert_stat(&s,out);
-    release_mount(lease);
-    return r;
+    if (!out) return -EFAULT;
+    if (host_fstat(h,&s)) return -errno;
+    convert_stat(&s,out); return 0;
 }
 static int64_t do_stat(const char *guest,GuestStat *out) {
-    return stat_path(guest,out,0);
+    char path[1024]; HostStat s;
+    int e=translate(guest,path,sizeof(path));
+    if (e) return -e;
+    if (save_path(guest)) current_copy(path,sizeof(path),0);
+    if (!out) return -EFAULT;
+    if (host_stat(path,&s)) return -errno;
+    convert_stat(&s,out); return 0;
 }
 static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
     pthread_mutex_lock(&lock);
@@ -820,68 +672,51 @@ static int64_t do_getdents(int fd,char *buffer,uint64_t size,int64_t *basep) {
 }
 static int64_t path_op(const char *guest,int op,int mode) {
     if (game_path(guest)) return -EROFS;
-    char path[1024]; uint64_t lease;
-    int e=translate_mode(guest,path,sizeof(path),1,&lease);
+    char path[1024];
+    int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     int r= op==0 ? mkdir(path,mode ? mode : 0755) : op==1 ? rmdir(path) : unlink(path);
-    int result=r ? -errno : 0;
-    release_mount(lease);
-    return result;
+    return r ? -errno : 0;
 }
 static int64_t do_rename(const char *from,const char *to) {
     if (game_path(from) || game_path(to)) return -EROFS;
-    char a[1024],b[1024]; uint64_t from_lease,to_lease=0;
-    int e=translate_mode(from,a,sizeof(a),1,&from_lease);
-    if (!e) e=translate_mode(to,b,sizeof(b),1,&to_lease);
-    int r=-e;
-    if (!e) {
+    char a[1024],b[1024];
+    int e=translate(from,a,sizeof(a));
+    if (!e) e=translate(to,b,sizeof(b));
+    if (e) return -e;
 #ifdef _WIN32
-        /* POSIX rename replaces an existing target; the CRT's fails. */
-        r=MoveFileExA(a,b,MOVEFILE_REPLACE_EXISTING) ? 0 : -compat_errno_from_win32(GetLastError());
+    /* POSIX rename replaces an existing target; the CRT's fails. */
+    return MoveFileExA(a,b,MOVEFILE_REPLACE_EXISTING) ? 0 : -compat_errno_from_win32(GetLastError());
 #else
-        r=rename(a,b) ? -errno : 0;
+    return rename(a,b) ? -errno : 0;
 #endif
-    }
-    release_mount(to_lease); release_mount(from_lease);
-    return r;
 }
 static int64_t do_ftruncate(int fd,int64_t length) {
-    File *pin;
-    int h=begin_file_io(fd,1,&pin);
+    int h=host_fd_written(fd);
     if (h<0) return -EBADF;
 #ifdef _WIN32
-    int e=_chsize_s(h,length);
+    return _chsize_s(h,length) ? -errno : 0;
 #else
-    int e=ftruncate(h,length) ? (errno ? errno : EIO) : 0;
+    return ftruncate(h,length) ? -errno : 0;
 #endif
-    finish_file_io(pin,e);
-    return -e;
 }
 static int64_t do_truncate(const char *guest,int64_t length) {
     if (game_path(guest)) return -EROFS;
-    char path[1024]; uint64_t lease;
-    int e=translate_mode(guest,path,sizeof(path),1,&lease);
+    char path[1024];
+    int e=translate(guest,path,sizeof(path));
     if (e) return -e;
-    File *transaction=save_path(guest) ? current_copy(path,sizeof(path),1) : NULL;
+    if (save_path(guest)) current_copy(path,sizeof(path),1);
 #ifdef _WIN32
     int h=open(path,O_RDWR|O_BINARY);
-    int r=h<0 ? -(errno ? errno : EIO) : -_chsize_s(h,length);
-    if (h>=0) { int e=close_error(h); if (!r) r=-e; }
-#else
-    int r=truncate(path,length) ? -(errno ? errno : EIO) : 0;
-#endif
-    finish_file_io(transaction,-r);
-    release_mount(lease);
+    if (h<0) return -errno;
+    int r=_chsize_s(h,length) ? -errno : 0;
+    close(h);
     return r;
+#else
+    return truncate(path,length) ? -errno : 0;
+#endif
 }
-static int64_t do_fsync(int fd) {
-    File *pin;
-    int h=begin_file_io(fd,0,&pin);
-    if (h<0) return -EBADF;
-    int e=fsync(h) ? (errno ? errno : EIO) : 0;
-    finish_file_io(pin,e);
-    return -e;
-}
+static int64_t do_fsync(int fd) { int h=host_fd(fd); if (h<0) return -EBADF; return fsync(h) ? -errno : 0; }
 static int flush_guest_files(void) {
     int first_error=0;
     pthread_mutex_lock(&lock);
@@ -891,7 +726,6 @@ static int flush_guest_files(void) {
         if (fsync(file->host)) {
             int error=errno ? errno : EIO;
             if (!first_error) first_error=error;
-            remember_storage_error(file,error);
             fprintf(stderr,"Runtime: sync failed for %s: %s\n",file->path,strerror(error));
         }
     }
@@ -910,17 +744,15 @@ static ABI void sce_sync(void) {
     runtime_file_note_time("sync","/savedata (all writable files)",0,r,start);
 }
 static int64_t do_access(const char *guest,int mode) {
-    char path[1024]; uint64_t lease;
-    int e=translate_mode(guest,path,sizeof(path),(mode&2)!=0,&lease);
+    char path[1024];
+    int e=translate(guest,path,sizeof(path));
     if (e) return -e;
     if (save_path(guest)) current_copy(path,sizeof(path),0);
 #ifdef _WIN32
-    int r=access(path,mode&6) ? -errno : 0; /* X_OK is invalid for the CRT */
+    return access(path,mode&6) ? -errno : 0; /* X_OK is invalid for the CRT */
 #else
-    int r=access(path,mode&7) ? -errno : 0;
+    return access(path,mode&7) ? -errno : 0;
 #endif
-    release_mount(lease);
-    return r;
 }
 
 /* Convention adapters: sceKernel* -> Orbis error codes, POSIX -> -1 + errno. */
@@ -1004,10 +836,7 @@ static ABI int32_t sce_check_reachability(const char *p) {
 /* Detroit (2026-11-08): sceKernelGetdents(fd, buf, nbytes) = getdirentries without the base;
  * sceKernelChmod: modes are not kept here, so it succeeds when the path exists. */
 static ABI int64_t sce_getdents_nobase(int fd,char *b,uint64_t n) { return sce(timed_getdents(fd,b,n,NULL)); }
-static ABI int32_t sce_chmod(const char *p,int m) {
-    (void)m;
-    GuestStat s; return (int32_t)sce(stat_path(p,&s,1));
-}
+static ABI int32_t sce_chmod(const char *p,int m) { (void)m; GuestStat s; return (int32_t)sce(do_stat(p,&s)); }
 
 static const RuntimeExport exports[]={
     {"sceKernelOpen",sce_open}, {"open",posix_open}, {"_open",posix_open},
@@ -1047,5 +876,4 @@ void runtime_file_report(void) {
     printf("Runtime: files opened=%zu, reads=%zu (%llu bytes), writes=%zu, not found=%zu\n",
            opens,reads,(unsigned long long)bytes_read,writes,missing);
 }
-
 

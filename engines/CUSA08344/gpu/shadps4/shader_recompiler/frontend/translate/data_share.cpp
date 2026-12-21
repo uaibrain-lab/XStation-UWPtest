@@ -50,14 +50,6 @@ void Translator::EmitDataShare(const GcnInst& inst) {
         return DS_OP<IR::U64>(inst, AtomicOp::Xor, true);
     case Opcode::DS_SUB_U32:
         return DS_OP(inst, AtomicOp::Sub, false);
-    case Opcode::DS_MIN_F32:
-        return DS_OP_F32_MINMAX(inst, false, false);
-    case Opcode::DS_MAX_F32:
-        return DS_OP_F32_MINMAX(inst, true, false);
-    case Opcode::DS_MIN_RTN_F32:
-        return DS_OP_F32_MINMAX(inst, false, true);
-    case Opcode::DS_MAX_RTN_F32:
-        return DS_OP_F32_MINMAX(inst, true, true);
     case Opcode::DS_INC_U32:
         return DS_OP(inst, AtomicOp::Inc, false);
     case Opcode::DS_DEC_U32:
@@ -230,37 +222,6 @@ void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
         } else {
             SetDst64(inst.dst[0], original_val);
         }
-    }
-}
-
-// Detroit: LDS float min/max with 32-bit integer atomics only (D3D12 has no float atomic
-// min/max, and these ops then flow through the existing LDS passes unchanged). Same idea as
-// upstream shadPS4's fallback (f048bb7): non-negative floats order like signed integers and
-// negative floats order like reversed unsigned integers. Both atomics are always issued; the
-// one that does not apply gets its identity operand (INT_MIN/UINT_MAX for max, INT_MAX/0 for
-// min) and leaves memory unchanged, so no divergent branch is needed.
-// Not modelled: NaN propagation rules of the GCN float compare.
-void Translator::DS_OP_F32_MINMAX(const GcnInst& inst, bool is_max, bool rtn) {
-    const bool is_gds = inst.control.ds.gds;
-    const IR::U32 addr{GetSrc(inst.src[0])};
-    const IR::U32 bits{GetSrc(inst.src[1])};
-    const IR::U32 offset =
-        ir.Imm32((u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0));
-    const IR::U32 addr_offset = ir.IAdd(addr, offset);
-    const IR::U1 negative{ir.ILessThan(bits, ir.Imm32(0), true)}; // sign bit, -0.0 included
-    // Non-negative value: signed max/min. Negative value: unsigned min/max on the raw bits.
-    const IR::U32 signed_operand{
-        ir.Select(negative, ir.Imm32(is_max ? 0x80000000u : 0x7FFFFFFFu), bits)};
-    const IR::U32 unsigned_operand{
-        ir.Select(negative, bits, ir.Imm32(is_max ? 0xFFFFFFFFu : 0u))};
-    const IR::U32 signed_old{
-        is_max ? ir.SharedAtomicIMax(addr_offset, signed_operand, true, is_gds)
-               : ir.SharedAtomicIMin(addr_offset, signed_operand, true, is_gds)};
-    const IR::U32 unsigned_old{
-        is_max ? ir.SharedAtomicIMin(addr_offset, unsigned_operand, false, is_gds)
-               : ir.SharedAtomicIMax(addr_offset, unsigned_operand, false, is_gds)};
-    if (rtn) {
-        SetDst(inst.dst[0], IR::U32{ir.Select(negative, unsigned_old, signed_old)});
     }
 }
 

@@ -69,10 +69,6 @@
   ],
   "CUSA08344": [
     {
-      "file": "dxil_function.c",
-      "sha256": "ef0741d6f3c950cbb3c488e334e92fe1db022c8addc5c068920a9f285a8f6839"
-    },
-    {
       "file": "dzn_cmd_buffer.c",
       "sha256": "cae2a81833a987c17a6951da821766b08d443e57f9a547542d98c030f6197122"
     },
@@ -81,16 +77,8 @@
       "sha256": "c4db73d1bb1daed13f2e6d50f4009d45065c71ceacfa9dca80fed285e6b7d396"
     },
     {
-      "file": "dzn_device.c",
-      "sha256": "e95a27c47336196719c653370c17915aeef1b51ca7654740418f3b919d39b5e6"
-    },
-    {
       "file": "dzn_pipeline.c",
       "sha256": "9f653ce62d63d08e195c285e5edd941cdeaea5266b5b3cc12aa74053ad0f642c"
-    },
-    {
-      "file": "nir_to_dxil.c",
-      "sha256": "67ff26b7cbfe2894aa0c9c749ac7c37e1ac33950441c3561d3b14fc7daa403f6"
     }
   ]
 }

@@ -22,7 +22,7 @@ namespace Serialization {
 // bbport: above every version a release has used (1.9.2: 11, 8, 6), never back to an old one: the
 // GPU rollback to 1.8.2's code took them back to 7, 7, 5, and a cache another build wrote into
 // the same folder then passed as this build's.
-static constexpr u32 ShaderBinaryVersion = 80u; // 80: DS_MIN/MAX[_RTN]_F32 via paired integer atomics; 79: SDWA VOPC SGPR destination, F32x2 SSA undef, CFG fallthrough; 78: upstream recompiler backports (EXEC scope, phi order/folding, undef U64, RCP/RSQ clamp, coarse derivatives, EmitCut); 77: upstream opcode backports (S_BFM_B64, S_GETREG_B32, S_SLEEP, BUFFER_WBINVL1(_SC), IMAGE_SAMPLE_D_CL, IMAGE_GATHER4_C_L); 76: 64-bit buffer atomics X2 (add/sub/and/or/xor/cmpswap), GLC return and 32-bit BUFFER_ATOMIC_SUB; 75: mixed unobserved additive LDS64 reductions; 74: merge DET-009 element-index correction and Work shader changes; 73: DS subword and integer reductions; 72: sub-dword descriptor offsets; 71: typed LDS/GDS storage and spill barriers; 70: packed storage access; 69: preserve independent LDS halfword updates; 68: reuse existing LDS control barriers; 67: LDS read-modify-write atomic hazards; 66: subgroup clock divergence; 65: retain arithmetic wave64 lowerings when LDS budget is exhausted; 64: split-word inverse ballot mask provenance; 63: native ReadLane uses subgroup shuffle; 62: LDS barrier guards for partial returns; 61: suppress wave64 LDS collectives after partial returns; 60: avoid LDS scratch for arithmetic-only wave64 lowering; 59: complete inverse ballot mask producer traversal; 58: LDS barrier after final shared access; 57: LDS divergent conditional loop exits; 56: atomic and WriteLane divergence guards; 55: subgroup-dependent barrier guards; 54: conservative phi control divergence; 53: dynamic ReadLane in uniform emulated wave64 blocks; 52: dynamic lane alias and phi producer guards; 51: workgroup divergence guards and explicit opt-in tail barriers; 50: typed image atomic pointers and single-CAS float atomics; 49: bounded image atomics and single-CAS buffer float min/max; 48: integer gather via four addressed texel reads; 47: multidimensional integer fetch; 46: integer texture border colors; 45: integer texture LOD selection from derivatives; 44: integer fetch sampler addressing; 43: bounded integer texture fetch and signed offsets; 42: depth-reference gradient sampling and image atomic subtraction; 41: depth comparison sample variants and array layer coordinate fix; 40: integer multiply-accumulate, carry outputs and bitfield bounds; 39: divide result fixup and packed byte/word operations; 38: IEEE classification and saturated scalar conversions; 37: vector half precision, packed signed math and shift fixes; 36: complete vector comparisons and FP64 conversions; 35: scalar bitwise, conditional move, bit scan and sign extension; 34: complete SAVEEXEC and scalar shift operations; 33: correct 64-bit first-set-bit scans; 32: race-free wave64 scratch and partial wave bounds; 31: always lower WriteLane; 30: preserve both EXEC halves on scalar writes; partial constant inverse ballots (Detroit Gallery); 29: plain-loop cs 1bdc8340, 4d052300 (Detroit); 28: integer texture samples as texel reads (Detroit); 27: for all shaders; 26: windows over waterfall indices instead of DMA (Detroit); 25: plain-loop cs f6fc43e1, 64dc5df7 (Detroit); 24: WaveMaxU32 (Detroit); 23: material pointers at x, x + 1 too (Detroit); 22: ReadFirstLane(user data + instance) offsets (Detroit); 21: walker follows material pointers loaded from buffers (Detroit, 2026-11-08); 20: SRT walker gets the workgroup id, split dispatches (Detroit, 2026-11-08); 19: mrt_mask only for real exports (Detroit); 18: per-shader loop guard (Detroit, 2026-11-08); 17: helper-lane ReadFirstLane + wave64 half base (Spider-Man, 2026-11-05); 13: SRT windows over workgroup ids, 15: per-shader DMA, 16: value-indexed windows (God of War, 2026-11-04; 14 was an Xbox test build)
+static constexpr u32 ShaderBinaryVersion = 75u; // 75: mixed unobserved additive LDS64 reductions; 74: merge DET-009 element-index correction and Work shader changes; 73: DS subword and integer reductions; 72: sub-dword descriptor offsets; 71: typed LDS/GDS storage and spill barriers; 70: packed storage access; 69: preserve independent LDS halfword updates; 68: reuse existing LDS control barriers; 67: LDS read-modify-write atomic hazards; 66: subgroup clock divergence; 65: retain arithmetic wave64 lowerings when LDS budget is exhausted; 64: split-word inverse ballot mask provenance; 63: native ReadLane uses subgroup shuffle; 62: LDS barrier guards for partial returns; 61: suppress wave64 LDS collectives after partial returns; 60: avoid LDS scratch for arithmetic-only wave64 lowering; 59: complete inverse ballot mask producer traversal; 58: LDS barrier after final shared access; 57: LDS divergent conditional loop exits; 56: atomic and WriteLane divergence guards; 55: subgroup-dependent barrier guards; 54: conservative phi control divergence; 53: dynamic ReadLane in uniform emulated wave64 blocks; 52: dynamic lane alias and phi producer guards; 51: workgroup divergence guards and explicit opt-in tail barriers; 50: typed image atomic pointers and single-CAS float atomics; 49: bounded image atomics and single-CAS buffer float min/max; 48: integer gather via four addressed texel reads; 47: multidimensional integer fetch; 46: integer texture border colors; 45: integer texture LOD selection from derivatives; 44: integer fetch sampler addressing; 43: bounded integer texture fetch and signed offsets; 42: depth-reference gradient sampling and image atomic subtraction; 41: depth comparison sample variants and array layer coordinate fix; 40: integer multiply-accumulate, carry outputs and bitfield bounds; 39: divide result fixup and packed byte/word operations; 38: IEEE classification and saturated scalar conversions; 37: vector half precision, packed signed math and shift fixes; 36: complete vector comparisons and FP64 conversions; 35: scalar bitwise, conditional move, bit scan and sign extension; 34: complete SAVEEXEC and scalar shift operations; 33: correct 64-bit first-set-bit scans; 32: race-free wave64 scratch and partial wave bounds; 31: always lower WriteLane; 30: preserve both EXEC halves on scalar writes; partial constant inverse ballots (Detroit Gallery); 29: plain-loop cs 1bdc8340, 4d052300 (Detroit); 28: integer texture samples as texel reads (Detroit); 27: for all shaders; 26: windows over waterfall indices instead of DMA (Detroit); 25: plain-loop cs f6fc43e1, 64dc5df7 (Detroit); 24: WaveMaxU32 (Detroit); 23: material pointers at x, x + 1 too (Detroit); 22: ReadFirstLane(user data + instance) offsets (Detroit); 21: walker follows material pointers loaded from buffers (Detroit, 2026-11-08); 20: SRT walker gets the workgroup id, split dispatches (Detroit, 2026-11-08); 19: mrt_mask only for real exports (Detroit); 18: per-shader loop guard (Detroit, 2026-11-08); 17: helper-lane ReadFirstLane + wave64 half base (Spider-Man, 2026-11-05); 13: SRT windows over workgroup ids, 15: per-shader DMA, 16: value-indexed windows (God of War, 2026-11-04; 14 was an Xbox test build)
 static constexpr u32 ShaderMetaVersion = 20u; // 20: integer sampler Z address specialization; 19: integer sampler border color specialization; 18: sampler LOD specialization; 17: integer fetch sampler axis specialization; 16: invalidate potentially patched SRT walkers; 15: is_srgb only with a degamma sampler, integer_fetch_* only for the texel-read programs (Detroit, 2026-11-10); 14: PersistentSrtInfo draw_value_out/in (Detroit, 2026-11-08); 13: PersistentSrtInfo::workgroup_dependent (Detroit, 2026-11-08); 12: mrt_mask only for real exports (Detroit, 2026-11-08); 10: permutation indices never reused (bbport)
                                                // 11: Info::loads saved (bbport)
 static constexpr u32 PipelineKeyVersion = 11u; // 8: + geometry, 9: baked state, 10: baked off by default (bbport, Dozen)
@@ -417,27 +417,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 }
 
 extern "C" void runtime_heap_checkpoint(const char* where); // God of War port: BB_HEAP_CHECKPOINTS
-
-// Detroit (2026-12-21): preload progress for the host's HUD ("Preparing shaders: done / total")
-// through the tlou_shader_warmup_status ABI. Only counters: the preload itself is unchanged.
-namespace PreloadProgress {
-std::atomic<u64> state{0}; // 0 not started, 1 preloading, 2 finished
-std::atomic<u64> total{0}, done{0}, graphics{0}, compute{0}, stale{0}, elapsed_ms{0};
-std::atomic<u64> reason{0}; // 0 preloaded, 1 no cache yet, 2 incompatible cache rebuilt, 3 disabled
-std::chrono::steady_clock::time_point start;
-void Finish(u64 why) {
-    elapsed_ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                         std::chrono::steady_clock::now() - start)
-                         .count());
-    reason = why;
-    state.store(2, std::memory_order_release);
-}
-} // namespace PreloadProgress
-
 void PipelineCache::WarmUp() {
-    PreloadProgress::start = std::chrono::steady_clock::now();
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
-        PreloadProgress::Finish(3);
         return;
     }
 
@@ -470,7 +451,6 @@ void PipelineCache::WarmUp() {
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
     if (profile_data.empty()) {
         start_cache();
-        PreloadProgress::Finish(1);
         return;
     }
     if (profile_data.size() != sizeof(Shader::Profile)) {
@@ -488,7 +468,6 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "Pipeline cache isn't compatible with current system: rebuilding it");
         Storage::DataBase::Instance().Clear();
         start_cache();
-        PreloadProgress::Finish(2);
         return;
     }
     std::vector<u8> versions_data{};
@@ -499,7 +478,6 @@ void PipelineCache::WarmUp() {
         std::printf("Pipeline cache: written by another cache format, starting a new one\n");
         Storage::DataBase::Instance().Clear();
         start_cache();
-        PreloadProgress::Finish(2);
         return;
     }
 
@@ -525,8 +503,6 @@ void PipelineCache::WarmUp() {
         range_first = u32(std::strtoul(env, &end, 10));
         range_last = end && *end == '-' ? u32(std::strtoul(end + 1, nullptr, 10)) : range_first;
     }
-    PreloadProgress::total = Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey);
-    PreloadProgress::state.store(1, std::memory_order_release);
     const char* kind_env = std::getenv("BB_PRELOAD_KIND");
     const int only_kind = !kind_env ? -1 : kind_env[0] == 'c' ? 1 : kind_env[0] == 'g' ? 0 : -1;
     Storage::DataBase::Instance().ForEachBlob(
@@ -560,11 +536,6 @@ void PipelineCache::WarmUp() {
 
             if (result) {
                 ++num_pipelines;
-                ++(is_compute ? PreloadProgress::compute : PreloadProgress::graphics);
-            }
-            // Built here unless BB_PRELOAD_THREADS collects them for BuildPreloaded.
-            if (!preload_jobs) {
-                ++PreloadProgress::done;
             }
         });
 
@@ -582,9 +553,6 @@ void PipelineCache::WarmUp() {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
     }
-    PreloadProgress::stale = num_total_pipelines - num_pipelines;
-    PreloadProgress::done = PreloadProgress::total.load();
-    PreloadProgress::Finish(0);
 
     runtime_heap_checkpoint("warm-up before FinishPreload");
     Storage::DataBase::Instance().FinishPreload();
@@ -610,7 +578,6 @@ u32 PipelineCache::BuildPreloaded(std::vector<PreloadJob>& jobs) {
     const auto build = [&] {
         for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
             auto& job = jobs[i];
-            PreloadProgress::done.fetch_add(1, std::memory_order_relaxed);
             if (job.compute) {
                 job.compute_pipeline = std::make_unique<ComputePipeline>(
                     instance, scheduler, desc_heap, profile, *pipeline_cache, job.compute_key,
@@ -785,28 +752,3 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
 }
 
 } // namespace Shader
-
-// Detroit (2026-12-21): read by tlou194_uwp_entry.c. Layout of the host's ShaderWarmupStatus:
-// state, total, done, graphics, compute, skipped (stale), deferred (always 0), elapsed ms, reason.
-extern "C" uint32_t xstation_gpu_shader_preload(uint64_t* out, uint32_t count) {
-    namespace P = Vulkan::PreloadProgress;
-    if (!out || count < 9) {
-        return 0;
-    }
-    out[0] = P::state.load(std::memory_order_acquire);
-    out[1] = P::total;
-    out[2] = P::done;
-    out[3] = P::graphics;
-    out[4] = P::compute;
-    out[5] = P::stale;
-    out[6] = 0;
-    out[7] = out[0] == 2 ? P::elapsed_ms.load()
-                         : u64(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now() - P::start)
-                                   .count());
-    out[8] = P::reason;
-    for (uint32_t i = 9; i < count; ++i) {
-        out[i] = 0;
-    }
-    return 1;
-}

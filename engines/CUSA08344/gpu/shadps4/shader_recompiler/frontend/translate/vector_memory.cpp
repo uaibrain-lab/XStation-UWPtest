@@ -7,11 +7,6 @@ namespace Shader::Gcn {
 
 void Translator::EmitVectorMemory(const GcnInst& inst) {
     switch (inst.opcode) {
-        // Backport from upstream shadPS4: L1 writeback/invalidate as a device-scope barrier.
-    case Opcode::BUFFER_WBINVL1_SC:
-    case Opcode::BUFFER_WBINVL1:
-        ir.DeviceMemoryBarrier();
-        return;
         // MUBUF / MTBUF
 
         // Buffer load operations
@@ -91,20 +86,6 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
         return BUFFER_ATOMIC(AtomicOp::Swap, inst);
     case Opcode::BUFFER_ATOMIC_CMPSWAP:
         return BUFFER_ATOMIC(AtomicOp::CmpSwap, inst);
-    case Opcode::BUFFER_ATOMIC_SUB:
-        return BUFFER_ATOMIC(AtomicOp::Sub, inst);
-    case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::CmpSwap, inst);
-    case Opcode::BUFFER_ATOMIC_ADD_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Add, inst);
-    case Opcode::BUFFER_ATOMIC_SUB_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Sub, inst);
-    case Opcode::BUFFER_ATOMIC_AND_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::And, inst);
-    case Opcode::BUFFER_ATOMIC_OR_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Or, inst);
-    case Opcode::BUFFER_ATOMIC_XOR_X2:
-        return BUFFER_ATOMIC<IR::U64>(AtomicOp::Xor, inst);
     case Opcode::BUFFER_ATOMIC_SMIN:
         return BUFFER_ATOMIC(AtomicOp::Smin, inst);
     case Opcode::BUFFER_ATOMIC_SMIN_X2:
@@ -190,7 +171,6 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_SAMPLE:
     case Opcode::IMAGE_SAMPLE_C_D:
     case Opcode::IMAGE_SAMPLE_D:
-    case Opcode::IMAGE_SAMPLE_D_CL:
     case Opcode::IMAGE_SAMPLE_L:
     case Opcode::IMAGE_SAMPLE_B:
     case Opcode::IMAGE_SAMPLE_LZ:
@@ -216,7 +196,6 @@ void Translator::EmitVectorMemory(const GcnInst& inst) {
     case Opcode::IMAGE_GATHER4_L:
     case Opcode::IMAGE_GATHER4_LZ:
     case Opcode::IMAGE_GATHER4_C:
-    case Opcode::IMAGE_GATHER4_C_L:
     case Opcode::IMAGE_GATHER4_O:
     case Opcode::IMAGE_GATHER4_C_O:
     case Opcode::IMAGE_GATHER4_C_LZ:
@@ -411,17 +390,8 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         case AtomicOp::Swap:
             return ir.BufferAtomicSwap(handle, address, vdata_val, buffer_info);
         case AtomicOp::CmpSwap: {
-            // GCN CMPSWAP: vdata holds the new value, the compare value follows it.
-            // The X2 form uses vdata[0..1] as new and vdata[2..3] as compare.
-            if constexpr (std::is_same_v<T, IR::U64>) {
-                const IR::Value cmp_val = ir.PackUint2x32(
-                    ir.CompositeConstruct(ir.GetVectorReg<Shader::IR::U32>(vdata + 2),
-                                          ir.GetVectorReg<Shader::IR::U32>(vdata + 3)));
-                return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
-            } else {
-                const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
-                return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
-            }
+            const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
+            return ir.BufferAtomicCmpSwap(handle, address, vdata_val, cmp_val, buffer_info);
         }
         case AtomicOp::FCmpSwap: {
             const IR::Value cmp_val = ir.GetVectorReg(vdata + 1);
@@ -429,8 +399,6 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
         }
         case AtomicOp::Add:
             return ir.BufferAtomicIAdd(handle, address, vdata_val, buffer_info);
-        case AtomicOp::Sub:
-            return ir.BufferAtomicISub(handle, address, vdata_val, buffer_info);
         case AtomicOp::Smin:
             return ir.BufferAtomicIMin(handle, address, vdata_val, true, buffer_info);
         case AtomicOp::Umin:
@@ -460,10 +428,7 @@ void Translator::BUFFER_ATOMIC(AtomicOp op, const GcnInst& inst) {
 
     if (mubuf.glc) {
         if constexpr (std::is_same_v<T, IR::U64>) {
-            // The pre-op 64-bit value is returned in vdata[0..1] (low word first).
-            const IR::Value words = ir.UnpackUint2x32(IR::U64{original_val});
-            ir.SetVectorReg(vdata, IR::U32{ir.CompositeExtract(words, 0)});
-            ir.SetVectorReg(vdata + 1, IR::U32{ir.CompositeExtract(words, 1)});
+            UNREACHABLE();
         } else {
             ir.SetVectorReg(vdata, T{original_val});
         }
@@ -676,8 +641,7 @@ IR::Value EmitImageSample(IR::IREmitter& ir, const GcnInst& inst, const IR::Scal
         info.gather_comp.Assign(std::bit_width(mimg.dmask) - 1);
         info.is_gather.Assign(true);
     } else {
-        info.has_derivatives.Assign(flags.test(MimgModifier::Derivative) ||
-                                    flags.test(MimgModifier::CoarseDerivative));
+        info.has_derivatives.Assign(flags.test(MimgModifier::Derivative));
     }
 
     // Load all dwords of T# and S#. We will use them as the handle that will guide

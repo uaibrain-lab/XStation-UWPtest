@@ -19,12 +19,6 @@ void Translator::EmitFlowControl(const GcnInst& inst) {
     case Opcode::S_TRAP:
         LOG_WARNING(Render_Vulkan, "S_TRAP instruction!");
         return;
-    case Opcode::S_SLEEP:
-        // Backport from upstream shadPS4: wave scheduling delay is not emulated.
-        LOG_WARNING(Render_Vulkan, "S_SLEEP instruction ignored");
-        return;
-    case Opcode::S_GETREG_B32:
-        return S_GETREG_B32(inst);
     case Opcode::S_GETPC_B64:
         return S_GETPC_B64(inst);
     case Opcode::S_SETPC_B64:
@@ -51,22 +45,6 @@ void Translator::S_BARRIER() {
     ir.Barrier();
 }
 
-// Backport from upstream shadPS4 (1527741), with the guest rejection path instead of
-// UNREACHABLE: only HW_ID.SE_ID (register 4, bits 13-14) is supported. Vulkan exposes no
-// shader-engine placement, so report a single virtual shader engine.
-void Translator::S_GETREG_B32(const GcnInst& inst) {
-    const u32 selector = static_cast<u16>(inst.control.sopk.simm);
-    const u32 register_id = selector & 0x3f;
-    const u32 offset = (selector >> 6) & 0x1f;
-    const u32 width = ((selector >> 11) & 0x1f) + 1;
-    if (register_id != 4 || offset < 13 || offset + width > 15) {
-        LOG_ERROR(Render_Vulkan, "Unsupported S_GETREG_B32 register={} offset={} width={}",
-                  register_id, offset, width);
-        return LogMissingOpcode(inst);
-    }
-    SetDst(inst.dst[0], ir.Imm32(0));
-}
-
 void Translator::S_GETPC_B64(const GcnInst& inst) {
     const IR::ScalarReg dst{inst.dst[0].code};
     ir.SetScalarReg(dst, ir.GetPcLo(ir.Imm32(pc)));
@@ -85,10 +63,6 @@ void Translator::S_SENDMSG(const GcnInst& inst) {
             break;
         case SendMsgSimm::GsOp::Emit:
             ir.EmitVertex();
-            break;
-        case SendMsgSimm::GsOp::EmitCut:
-            ir.EmitVertex();
-            ir.EmitPrimitive();
             break;
         default:
             UNREACHABLE();

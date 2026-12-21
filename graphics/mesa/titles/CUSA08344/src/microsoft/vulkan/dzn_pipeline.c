@@ -2314,15 +2314,6 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
       view_mask = ri->viewMask;
    }
 
-   /* XStation Detroit (2026-12-21): trailing color slots without a format (VK_FORMAT_UNDEFINED, an unused
-    * attachment) are not counted. shadPS4 records depth-only passes with one color attachment of undefined
-    * format; on the Xbox Series S, D3D12 rejects a PSO whose RTFormats[0..NumRenderTargets-1] ends in
-    * DXGI_FORMAT_UNKNOWN (CreatePipelineState E_INVALIDARG, console 0.1.20.0: NumRenderTargets=1,
-    * RTFormats[0]=UNKNOWN, D32_FLOAT depth, pixel shader without outputs), which failed the command buffer.
-    * With no counted slot the RENDER_TARGET_FORMATS subobject is left out (zero render targets). */
-   while (color_count > 0 && color_fmts[color_count - 1] == VK_FORMAT_UNDEFINED)
-      color_count--;
-
    if (color_count > 0) {
       d3d12_gfx_pipeline_state_stream_new_desc(stream_desc, RENDER_TARGET_FORMATS, struct D3D12_RT_FORMAT_ARRAY, rts);
       rts->NumRenderTargets = color_count;

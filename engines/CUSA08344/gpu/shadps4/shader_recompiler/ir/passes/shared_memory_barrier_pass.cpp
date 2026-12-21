@@ -6,10 +6,9 @@
 #include <unordered_set>
 #include <vector>
 #include "shader_recompiler/ir/breadth_first_search.h"
+#include "shader_recompiler/ir/passes/workgroup_divergence.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
-// After the IR headers: workgroup_divergence.h uses IR::Inst and IR::Opcode without including them.
-#include "shader_recompiler/ir/passes/workgroup_divergence.h"
 #include "shader_recompiler/profile.h"
 
 namespace Shader::Optimization {

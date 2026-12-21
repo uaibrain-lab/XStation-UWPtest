@@ -601,9 +601,6 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
-        // Read the size before running the packet: once it signals the guest, the guest may
-        // already reuse the buffer.
-        const u32 packet_words = header->type3.NumWords() + 1;
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
         case PM4ItOpcode::Nop: {
@@ -632,8 +629,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::WaitOnDeCounterDiff: {
             const auto diff = it_body[0];
-            while (cblock.ce_count >= cblock.de_count &&
-                   (cblock.ce_count - cblock.de_count) >= diff) {
+            while ((cblock.de_count - cblock.ce_count) >= diff) {
                 YIELD_CE();
             }
             break;
@@ -656,7 +652,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                             static_cast<u32>(opcode), count);
         }
-        ccb = NextPacket(ccb, packet_words);
+        ccb = NextPacket(ccb, header->type3.NumWords() + 1);
     }
 
     FIBER_EXIT;
@@ -928,7 +924,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         RESUME_GFX(ce_task);
     }
 
-    auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
+    const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     // bbport (BB_GFX_YIELD=<packets>, 0 off): the graphics queue only yielded to the compute
     // queues when it had to wait, so compute work the guest submitted (and waits for: TLOU's
     // ~1400 skinning dispatches per frame, each followed by a fence) waited for the rest of the
@@ -1671,13 +1667,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::IndirectBuffer: {
                 const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-                if (indirect_buffer->chain) {
-                    // A chained buffer replaces the current one: the CP never comes back to the
-                    // rest of this buffer, which in reused segments still holds old commands.
-                    dcb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
-                    base_addr = reinterpret_cast<uintptr_t>(dcb.data());
-                    continue;
-                }
                 auto task = ProcessGraphics(
                     {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, {});
                 // Tasks start suspended: the nested body (and its scan) runs on this resume.
@@ -1699,8 +1688,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitOnCeCounter: {
-                while (cblock.ce_count <= cblock.de_count && ce_task.handle &&
-                       !ce_task.handle.done()) {
+                while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done()) {
                     RESUME_GFX(ce_task);
                 }
                 break;
@@ -1739,9 +1727,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                                 static_cast<u32>(opcode), count);
             }
-            // The size read before running the packet: a flip or an EOP interrupt lets the guest
-            // reuse this buffer while we are still on it, so the header may be gone by now.
-            dcb = NextPacket(dcb, count + 1);
+            dcb = NextPacket(dcb, header->type3.NumWords() + 1);
             break;
         }
     }
@@ -1952,15 +1938,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            if constexpr (is_indirect) {
-                if (indirect_buffer->chain) {
-                    // As for graphics, a chained buffer replaces the current one.
-                    acb = {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size};
-                    base_addr = reinterpret_cast<VAddr>(acb.data());
-                    acb_size = acb.size_bytes();
-                    continue;
-                }
-            }
             auto task = ProcessCompute<true>(
                 {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
             RESUME_ASC(task, vqid);

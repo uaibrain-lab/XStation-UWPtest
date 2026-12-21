@@ -554,9 +554,8 @@ void Runtime::CopyImageThroughBuffer(VideoCore::Image* src, VideoCore::Image* ds
 
 void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
     if (src->info.num_samples == 1 && dst->info.num_samples == 1) {
-        if ((instance.IsMaintenance8Supported() ||
-             src->info.props.is_depth == dst->info.props.is_depth) &&
-            src->aspect_mask == dst->aspect_mask) {
+        if (instance.IsMaintenance8Supported() ||
+            src->info.props.is_depth == dst->info.props.is_depth) {
             CopyImage(src, dst);
         } else {
             // Perform depth from/to color copy using the intermediate copy buffer.
