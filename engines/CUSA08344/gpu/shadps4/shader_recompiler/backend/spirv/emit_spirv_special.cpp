@@ -247,7 +247,7 @@ Id EmitMemtime(EmitContext& ctx) {
     if (ctx.profile.supports_shader_subgroup_clock) {
         return ctx.OpReadClockKHR(ctx.U64, ctx.ConstU32(std::to_underlying(spv::Scope::Subgroup)));
     } else {
-        return ctx.Constant(ctx.U64, 1U);
+        return ctx.Constant(ctx.U64, u64{1}); // two literal words: 1U made an invalid module
     }
 }
 
