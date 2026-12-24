@@ -45,3 +45,7 @@ __pycache__/
 *.dmp
 *.pkg
 *.psarc
+
+# Shaders extracted from the game (engines/CUSA08344/tests/corpus).
+shaders_detroit*/
+/corpus-local/

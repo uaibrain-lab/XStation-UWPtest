@@ -69,3 +69,10 @@ O 0.1.13.0 não carregou o runtime no console (`tlou-uwp-runtime.dll`, erro 126;
 O artefato `detroit-uwp-package` agora tem só: o `.msix`, `Microsoft.VCLibs.x64.14.00.appx` e o `.cer`. Hashes e a lista de arquivos ficam em `detroit-uwp-package-logs`.
 - 0.1.19.0 no console: o runtime carrega e o jogo inicia; `detroit_dozen_probe` mostra `d3d12=1`, `serialize_versioned_root_sig=1`, `dxil_dll=0/126`, `create_instance=-3` (VK_ERROR_INITIALIZATION_FAILED): o Dozen não cria a instância sem o validador DXIL. O pacote agora leva o `dxil.dll` x64 do DXC v1.8.2502 (o mesmo usado em `detroit-dxil.yml`), com a licença em `licenses/dxc`.
 - 0.1.20.0 no console: o jogo abre, mostra os menus (3744 quadros apresentados) e cria saves (`Checkpoints`, `Default`); ao entrar no jogo, `driver-diagnostics.log` registra `graphics variant creation failed ... result=0x80070057` e a gravação do command buffer falha (-13, `vk::Result=ErrorUnknown`, STOP). O stream do PSO que falhou (`failed-graphics-variant.stream`) tem `NumRenderTargets=1` com `RTFormats[0]=DXGI_FORMAT_UNKNOWN`, profundidade `D32_FLOAT` e um pixel shader sem saídas; os dois DXIL passam no `dxv`. O Dozen do Detroit deixa de contar slots de cor finais sem formato.
+
+## Shaders do jogo testados fora do console (2026-12-23)
+
+- `engines/CUSA08344/tests/corpus/extract_shaders.py <pasta CUSA08344>` só lê os arquivos do jogo e separa os shaders únicos, inclusive dos blocos compactados `segs` (deflate, pedaços de 64 KB). `run.sh` (Linux/WSL) passa todos pelo tradutor real e pelo `spirv-val`. Shaders e resultados nunca vão para o git.
+- Sem abrir os blocos `segs`: 1250 shaders (1214 do `eboot.bin`); 1242 traduzem, todos com SPIR-V válido depois da correção do 0.1.24.0; 8 não traduzem (FP16 + DPP, aparentemente variantes de PS4 Pro; o runtime responde `sceKernelIsNeoMode` = 0).
+- Dos 247 shaders que o console usou na sessão do 0.1.20.0, só 131 estão nesses 1250: os outros devem estar nos blocos `segs`. Falta rodar a extração que os abre.
+- Pacotes ainda sem teste no console: 0.1.24.0 (principal) e 0.1.23.0 (branch `detroit/package-main-engine`: motor e Dozen da `main`, para comparar).
